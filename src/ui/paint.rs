@@ -1,7 +1,11 @@
 //! Scrolling and drawing of the two panes. Only visible rows are ever looked
 //! at, so all of this costs the same for ten lines and for a billion.
 
-use adiff::{diff::Row, layout::LineLayout};
+use adiff::{
+    diff::Row,
+    folds::{Folds, Slot},
+    layout::LineLayout,
+};
 use gpui::*;
 
 use super::{
@@ -84,19 +88,28 @@ pub(super) struct Overview {
 
 impl Overview {
     /// One binary search per pixel, however many differences there are.
-    fn update(&mut self, version: u64, height: usize, map: &Alignment) {
+    fn update(&mut self, version: u64, height: usize, map: &Alignment, folds: Option<&Folds>) {
         if self.key == (version, height) {
             return;
         }
         self.key = (version, height);
         self.marks.clear();
-        let rows = map.row_count().max(height);
+        let count = folds.map_or(map.row_count(), |f| f.count());
+        let rows = count.max(height);
         for y in 0..height {
             let from = y * rows / height;
             let to = (y + 1) * rows / height;
-            let hunk = map.row(from).hunk.filter(|_| from < map.row_count());
-            let hunk =
-                hunk.or_else(|| map.next_hunk(from).filter(|h| map.hunk_rows(*h).start < to));
+            let hunk = match folds {
+                // Between two hunks are at most two folds and a pinned row.
+                Some(folds) => {
+                    (from..to.min(from + 4).min(count)).find_map(|at| match folds.slot(at) {
+                        Slot::Row(row) => map.row(row).hunk,
+                        Slot::Fold(_) => None,
+                    })
+                }
+                None => (map.row(from).hunk.filter(|_| from < count))
+                    .or_else(|| map.next_hunk(from).filter(|h| map.hunk_rows(*h).start < to)),
+            };
             let Some(hunk) = hunk else {
                 continue;
             };
@@ -139,11 +152,74 @@ pub(super) fn register_drag(view: &Entity<DiffView>, window: &mut Window) {
 impl DiffView {
     // ---- Scrolling ------------------------------------------------------
 
+    // Rows here are those of the view, which has fewer than the alignment when
+    // only differences are shown.
+
+    fn row_count(&self) -> usize {
+        match &self.folds {
+            Some(folds) => folds.count(),
+            None => self.map.row_count(),
+        }
+    }
+
+    fn slot(&self, row: usize) -> Slot {
+        match &self.folds {
+            Some(folds) => folds.slot(row),
+            None => Slot::Row(row),
+        }
+    }
+
+    /// The row of the view that shows, or hides, a row of the alignment.
+    pub(super) fn view_of(&self, row: usize) -> usize {
+        match &self.folds {
+            Some(folds) => folds.position(row),
+            None => row,
+        }
+    }
+
+    /// The row of the alignment at a row of the view.
+    pub(super) fn map_row(&self, row: usize) -> usize {
+        match self.slot(row) {
+            Slot::Row(row) => row,
+            Slot::Fold(rows) => rows.start,
+        }
+    }
+
+    pub(super) fn toggle_diffs_only(&mut self, cx: &mut Context<Self>) {
+        // Whatever the user looks at stays at the same height.
+        let caret = self.view_of(self.caret_row());
+        let page = self.geometry.visible_lines();
+        let seen = (self.distance(caret)).filter(|y| *y >= 0. && *y < page);
+        let mut anchor = match seen {
+            Some(_) => self.caret_row(),
+            None => self.map_row(self.top),
+        };
+        self.diffs_only = !self.diffs_only;
+        self.fold(None);
+        let row = self.caret_row();
+        if let Some(folds) = self.folds.as_ref().filter(|f| f.hides(row))
+            && let Some(line) = folds.nearest_line(&self.map, self.active, row, false)
+        {
+            self.caret = TextPos { line, byte: 0 };
+            self.anchor = self.caret;
+            self.goal_column = None;
+            self.marked = None;
+            if seen.is_some() {
+                anchor = self.caret_row();
+            }
+        }
+        self.place(self.view_of(anchor), 0, seen.unwrap_or(0.));
+        cx.notify();
+    }
+
     /// Text lines a row takes up.
     fn row_height(&mut self, row: usize) -> usize {
         if self.cache.wrap.is_none() {
             return 1;
         }
+        let Slot::Row(row) = self.slot(row) else {
+            return 1;
+        };
         let lines = self.map.row(row).lines;
         let mut height = 1;
         for (side, line) in lines.into_iter().enumerate() {
@@ -155,7 +231,7 @@ impl DiffView {
     }
 
     pub(super) fn scroll_by(&mut self, lines: f64) {
-        let total = self.map.row_count();
+        let total = self.row_count();
         if self.cache.wrap.is_none() {
             let position = (self.top as f64 + self.top_offset + lines).max(0.);
             self.top = position as usize;
@@ -186,9 +262,9 @@ impl DiffView {
     }
 
     /// Keeps the last row at the bottom of the view, not above it.
-    fn clamp_scroll(&mut self) {
+    pub(super) fn clamp_scroll(&mut self) {
         let mut room = self.geometry.visible_lines();
-        let mut row = self.map.row_count();
+        let mut row = self.row_count();
         // Leave a little space so that the end is visible as such.
         room -= 1.;
         while row > 0 && room > 0. {
@@ -228,7 +304,7 @@ impl DiffView {
     pub(super) fn reveal_caret(&mut self) {
         let layout = self.line_layout(self.active, self.caret.line);
         let sub = layout.row_of(self.caret.byte);
-        let row = self.caret_row();
+        let row = self.view_of(self.caret_row());
         let page = self.geometry.visible_lines();
         match self.distance(row).map(|y| y + sub as f64) {
             Some(y) if y < 0. => self.scroll_by(y),
@@ -250,6 +326,9 @@ impl DiffView {
 
     pub(super) fn reveal_rows(&mut self, rows: Range<usize>) {
         let page = self.geometry.visible_lines();
+        // The rows of a hunk are never folded.
+        let first = self.view_of(rows.start);
+        let rows = first..first + rows.len();
         let start = self.distance(rows.start);
         let end = self.distance(rows.end);
         if start.is_some_and(|y| y >= 1.) && end.is_some_and(|y| y <= page - 1.) {
@@ -261,7 +340,7 @@ impl DiffView {
 
     /// The row at a height, and which of its text lines.
     pub(super) fn row_at(&mut self, y: Pixels) -> (usize, usize) {
-        let total = self.map.row_count();
+        let total = self.row_count();
         let y = ((y - self.geometry.bounds.top()) / LINE_HEIGHT) as f64 + self.top_offset;
         if y < 0. {
             // Above the view, while selecting.
@@ -283,7 +362,10 @@ impl DiffView {
     /// Where a position is drawn, if it is in the view.
     pub(super) fn point_of(&mut self, position: TextPos) -> Option<Point<Pixels>> {
         let row = self.map.row_of(self.active, position.line);
-        let y = self.distance(row)?;
+        if self.folds.as_ref().is_some_and(|f| f.hides(row)) {
+            return None;
+        }
+        let y = self.distance(self.view_of(row))?;
         let layout = self.line_layout(self.active, position.line);
         let sub = layout.row_of(position.byte);
         let column = layout.column(position.byte) - layout.column(layout.row_range(sub).start);
@@ -295,7 +377,7 @@ impl DiffView {
 
     fn thumb(&self) -> Bounds<Pixels> {
         let track = self.geometry.track();
-        let total = self.map.row_count() as f64;
+        let total = self.row_count() as f64;
         let page = self.geometry.visible_lines();
         let height = track.size.height * (page / total.max(page)) as f32;
         let height = height.max(px(24.)).min(track.size.height);
@@ -330,7 +412,7 @@ impl DiffView {
             return;
         }
         let fraction = ((position.y - px(offset) - track.top()) / free).clamp(0., 1.) as f64;
-        let range = self.map.row_count() as f64 - self.geometry.visible_lines() + 1.;
+        let range = self.row_count() as f64 - self.geometry.visible_lines() + 1.;
         let row = fraction * range.max(0.);
         self.top = row as usize;
         self.top_offset = if self.cache.wrap.is_none() {
@@ -421,11 +503,15 @@ impl DiffView {
 
         // Collect the visible rows first.
         let mut rows = Vec::new();
+        let mut folded = Vec::new();
         let mut y = bounds.top() - LINE_HEIGHT * self.top_offset as f32;
         let mut row = self.top;
-        while y < bounds.bottom() && row < self.map.row_count() {
+        while y < bounds.bottom() && row < self.row_count() {
             let height = LINE_HEIGHT * self.row_height(row) as f32;
-            rows.push((row, self.map.row(row), y, height));
+            match self.slot(row) {
+                Slot::Row(row) => rows.push((row, self.map.row(row), y, height)),
+                Slot::Fold(range) => folded.push((range, y)),
+            }
             y += height;
             row += 1;
         }
@@ -446,6 +532,9 @@ impl DiffView {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for side in 0..2 {
                 self.paint_side(side, &rows, &painter, window, cx);
+                for (range, y) in &folded {
+                    self.paint_fold(side, range.clone(), *y, &painter, window, cx);
+                }
             }
             self.paint_center(&rows, &painter, window, cx);
             self.paint_scrollbar(window);
@@ -571,6 +660,34 @@ impl DiffView {
         }
     }
 
+    /// The strip that stands for equal lines that are not shown.
+    fn paint_fold(
+        &self,
+        side: usize,
+        rows: Range<usize>,
+        y: Pixels,
+        painter: &Painter,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let theme = self.theme;
+        let g = &self.geometry;
+        let area = Bounds::new(point(g.pane_left(side), y), size(g.pane, LINE_HEIGHT));
+        window.paint_quad(fill(area, theme.chrome));
+        // Copying or deleting a selection includes what is hidden in it.
+        let selection = self.selection();
+        let line = self.map.row(rows.start).lines[side];
+        if side == self.active
+            && line.is_some_and(|l| selection.start.line <= l && l < selection.end.line)
+        {
+            window.paint_quad(fill(area, theme.selection));
+        }
+        let unit = if rows.len() == 1 { "line" } else { "lines" };
+        let label = format!("{} equal {unit}", group(rows.len()));
+        let at = point(g.text_left(side), y);
+        painter.text(label, at, None, theme.muted, window, cx);
+    }
+
     fn paint_center(
         &mut self,
         rows: &[(usize, Row, Pixels, Pixels)],
@@ -633,7 +750,8 @@ impl DiffView {
         window.paint_quad(fill(border, theme.border));
         if self.comparing() {
             let height = f32::from(track.size.height) as usize;
-            self.overview.update(self.map_version, height, &self.map);
+            self.overview
+                .update(self.map_version, height, &self.map, self.folds.as_ref());
             for (range, [a, b]) in &self.overview.marks {
                 let color = match (a, b) {
                     (true, true) => theme.changed,
@@ -647,7 +765,7 @@ impl DiffView {
                 window.paint_quad(fill(mark, color));
             }
         }
-        if self.map.row_count() as f64 > self.geometry.visible_lines() {
+        if self.row_count() as f64 > self.geometry.visible_lines() {
             window.paint_quad(fill(self.thumb(), theme.thumb));
         }
     }

@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let t = Instant::now();
-    let opened = [open(&paths[0])?, open(&paths[1])?];
+    let opened = [open(&paths[0], None)?, open(&paths[1], None)?];
     let previews = opened.each_ref().map(|o| o.preview());
     time("open + preview", t);
     std::hint::black_box(previews);

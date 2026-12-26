@@ -19,8 +19,9 @@ use std::{
 use adiff::{
     diff::{Alignment, Hunk, compare, refine},
     doc::Document,
+    folds::Folds,
     layout::LineLayout,
-    load::{self, Container, Progress, Stamp},
+    load::{self, Container, Encoding, Progress, Stamp},
     text::{self, Codec, Decoded},
 };
 use gpui::{prelude::*, *};
@@ -40,6 +41,8 @@ actions!(
         CopyToLeft,
         ToggleWrap,
         ToggleWhitespace,
+        ToggleDiffsOnly,
+        Dismiss,
         Undo,
         Redo,
         Copy,
@@ -112,6 +115,8 @@ pub fn bind_keys(cx: &mut App) {
         key("alt-left", CopyToLeft),
         key("alt-z", ToggleWrap),
         key("alt-w", ToggleWhitespace),
+        key("alt-d", ToggleDiffsOnly),
+        key("escape", Dismiss),
         key("f6", SwitchSide),
         key(main_key!("z"), Undo),
         key(main_key!("shift-z"), Redo),
@@ -182,6 +187,8 @@ struct Side {
     path: Option<PathBuf>,
     doc: Document,
     container: Container,
+    /// The encoding chosen by the user, if it was not left to be recognized.
+    encoding: Option<Encoding>,
     stamp: Option<Stamp>,
     /// Identifies the current content; undo returns to earlier numbers.
     revision: u64,
@@ -197,6 +204,7 @@ impl Side {
             path: None,
             doc: Document::empty(),
             container: Container::Plain,
+            encoding: None,
             stamp: None,
             revision: 0,
             saved_revision: 0,
@@ -213,6 +221,11 @@ impl Side {
         self.path.is_none() && self.doc.line_count() == 0
     }
 
+    /// What it takes to read the file again in the same way.
+    fn request(&self) -> Request {
+        Some((self.path.clone()?, self.encoding))
+    }
+
     fn changed_on_disk(&self) -> bool {
         match (&self.path, self.stamp) {
             (Some(path), Some(stamp)) => Stamp::of(path).ok() != Some(stamp),
@@ -227,6 +240,9 @@ impl Side {
         }
     }
 }
+
+/// A file to open, and its encoding unless that is to be recognized.
+type Request = Option<(PathBuf, Option<Encoding>)>;
 
 /// A caret position: a line and a byte offset into its decoded text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -261,6 +277,7 @@ struct Cache {
 pub struct Options {
     pub paths: Vec<PathBuf>,
     pub wrap: bool,
+    pub diffs_only: bool,
     pub ignore_whitespace: bool,
     /// Print times relative to this.
     pub timing: Option<std::time::Instant>,
@@ -278,6 +295,11 @@ pub struct DiffView {
 
     wrap: bool,
     ignore_whitespace: bool,
+    diffs_only: bool,
+    /// Present while only differences are shown.
+    folds: Option<Folds>,
+    /// The side whose list of encodings is open.
+    menu: Option<usize>,
 
     active: usize,
     caret: TextPos,
@@ -336,6 +358,9 @@ impl DiffView {
             message: None,
             wrap: options.wrap,
             ignore_whitespace: options.ignore_whitespace,
+            diffs_only: options.diffs_only,
+            folds: None,
+            menu: None,
             active: 0,
             caret: TextPos::default(),
             anchor: TextPos::default(),
@@ -355,7 +380,7 @@ impl DiffView {
             timing: options.timing,
             _subscriptions: subscriptions,
         };
-        let mut paths = options.paths.into_iter();
+        let mut paths = options.paths.into_iter().map(|p| (p, None));
         this.load([paths.next(), paths.next()], window, cx);
         this
     }
@@ -371,13 +396,20 @@ impl DiffView {
 
     fn set_map(&mut self, map: Alignment) {
         self.map = map;
-        self.contents_changed();
+        self.contents_changed(None);
     }
 
-    fn contents_changed(&mut self) {
-        self.map_version += 1;
+    /// `pinned` is a row to show even if it is equal on both sides.
+    fn contents_changed(&mut self, pinned: Option<usize>) {
         self.cache.lines.clear();
         self.cache.refined.clear();
+        self.fold(pinned);
+        self.clamp_scroll();
+    }
+
+    fn fold(&mut self, pinned: Option<usize>) {
+        self.map_version += 1;
+        self.folds = (self.diffs_only && self.comparing()).then(|| Folds::new(&self.map, pinned));
     }
 
     fn line_layout(&mut self, side: usize, line: usize) -> Rc<LineLayout> {
@@ -409,7 +441,7 @@ impl DiffView {
 
     // ---- Files ----------------------------------------------------------
 
-    fn load(&mut self, paths: [Option<PathBuf>; 2], window: &mut Window, cx: &mut Context<Self>) {
+    fn load(&mut self, paths: [Request; 2], window: &mut Window, cx: &mut Context<Self>) {
         if paths.iter().all(|p| p.is_none()) {
             return;
         }
@@ -420,16 +452,11 @@ impl DiffView {
     }
 
     /// Shows the start of the files at once, then the whole comparison.
-    fn load_now(
-        &mut self,
-        mut paths: [Option<PathBuf>; 2],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_now(&mut self, mut paths: [Request; 2], window: &mut Window, cx: &mut Context<Self>) {
         // A side whose loading this interrupts has to start over.
         for (path, side) in paths.iter_mut().zip(&self.sides) {
             if side.partial && path.is_none() {
-                *path = side.path.clone();
+                *path = side.request();
             }
         }
         let keep = [0, 1].map(|s| self.sides[s].doc.clone());
@@ -442,12 +469,10 @@ impl DiffView {
         let opened = {
             let paths = paths.clone();
             cx.background_spawn(async move {
-                let open = |path: Option<PathBuf>| path.map(|p| load::open(&p)).transpose();
+                let open = |file: Request| file.map(|(p, e)| load::open(&p, e)).transpose();
                 let [a, b] = paths;
                 let opened = [open(a)?, open(b)?];
-                let size = |o: &Option<load::Opened>| {
-                    o.as_ref().map_or(0, |o| o.source.bytes().len() as u64)
-                };
+                let size = |o: &Option<load::Opened>| o.as_ref().map_or(0, |o| o.text_len());
                 shared
                     .total
                     .store(size(&opened[0]) + size(&opened[1]), Relaxed);
@@ -479,7 +504,7 @@ impl DiffView {
             let complete = [0, 1].map(|s| {
                 opened[s]
                     .as_ref()
-                    .is_none_or(|o| docs[s].byte_len() == o.source.bytes().len() as u64)
+                    .is_none_or(|o| docs[s].byte_len() == o.text_len())
             }) == [true, true];
             let shown = this.update_in(cx, |this, window, cx| {
                 let [doc_a, doc_b] = docs;
@@ -487,9 +512,10 @@ impl DiffView {
                     if let Some(o) = &opened[s] {
                         this.revisions += 1;
                         this.sides[s] = Side {
-                            path: paths[s].clone(),
+                            path: paths[s].as_ref().map(|p| p.0.clone()),
                             doc,
                             container: o.container,
+                            encoding: paths[s].as_ref().and_then(|p| p.1),
                             stamp: Some(o.stamp),
                             revision: this.revisions,
                             saved_revision: this.revisions,
@@ -683,7 +709,7 @@ impl DiffView {
         } else {
             target[side] = first;
         }
-        self.load(target, window, cx);
+        self.load(target.map(|p| p.map(|p| (p, None))), window, cx);
     }
 
     fn save(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -848,7 +874,7 @@ impl DiffView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = [0, 1].map(|s| {
             let side = &self.sides[s];
-            (side.path.clone()).filter(|_| side.partial || side.changed_on_disk())
+            (side.request()).filter(|_| side.partial || side.changed_on_disk())
         });
         if paths.iter().any(|p| p.is_some()) {
             self.load(paths, window, cx);
@@ -991,9 +1017,10 @@ impl DiffView {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         on: bool,
-        hint: &'static str,
+        hint: impl Into<SharedString>,
     ) -> Stateful<Div> {
         let theme = self.theme;
+        let hint = hint.into();
         div()
             .id(id)
             .flex()
@@ -1007,7 +1034,10 @@ impl DiffView {
                     .text_color(if on { theme.accent } else { theme.text })
             })
             .child(label.into())
-            .tooltip(move |_, cx| cx.new(|_| Hint { text: hint, theme }).into())
+            .tooltip(move |_, cx| {
+                let text = hint.clone();
+                cx.new(|_| Hint { text, theme }).into()
+            })
     }
 
     fn render_header(&self, s: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1068,13 +1098,13 @@ impl DiffView {
             })
     }
 
-    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let total = self.map.hunks().len();
         let summary = if let Some(job) = &self.job {
             format!("Comparing… {:.0}%", job.progress.fraction() * 100.)
         } else if !self.comparing() {
-            "Drop files here, or click a path above".into()
+            "Drop files here, or click a path below".into()
         } else if total == 0 {
             "Identical".into()
         } else {
@@ -1088,33 +1118,25 @@ impl DiffView {
                 None => format!("{} {unit}", group(total)),
             }
         };
-        let format_of = |s: usize| {
-            let side = &self.sides[s];
-            let encoding = match side.container {
-                Container::Plain => side.doc.codec.name(),
-                Container::Utf16Le => "UTF-16 LE",
-                Container::Utf16Be => "UTF-16 BE",
-            };
-            let crlf = self.eol(s) == "\r\n";
-            format!("{encoding} {}", if crlf { "CRLF" } else { "LF" })
+        // Otherwise it is a riddle why lines that look the same are not.
+        let eol_hint = (self.comparing()
+            && self.job.is_none()
+            && !self.ignore_whitespace
+            && self.eol(0) != self.eol(1))
+        .then(|| "Line endings differ · Alt+W to ignore".into());
+        let toggle = |id: &'static str, label: &'static str, on: bool, hint: &'static str| {
+            self.button(id, label, on, hint)
+                .border_l_1()
+                .border_color(theme.border)
+                .when(on, |d| d.bg(theme.hover))
         };
-        let formats = [format_of(0), format_of(1)];
-        let same_format = formats[0] == formats[1];
-        let format = if same_format {
-            formats[0].clone()
-        } else {
-            formats.join(" ↔ ")
-        };
-        let (line, _) = self.sides[self.active].doc.line_number(self.caret.line);
-        let column = self.caret_column() + 1;
-
         div()
             .flex()
             .flex_none()
             .items_center()
-            .h(px(26.))
+            .h(px(30.))
             .bg(theme.chrome)
-            .border_t_1()
+            .border_b_1()
             .border_color(theme.border)
             .text_color(theme.muted)
             .child(
@@ -1133,39 +1155,174 @@ impl DiffView {
                     .px(px(8.))
                     .truncate()
                     .text_color(theme.warning)
-                    .children(self.message.clone()),
+                    .children(self.message.clone().or(eol_hint)),
             )
-            .when(self.comparing(), |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(8.))
-                        .text_color(if same_format {
-                            theme.muted
-                        } else {
-                            theme.warning
-                        })
-                        .child(format),
-                )
-            })
-            .child(div().flex_none().px(px(8.)).child(format!(
-                "{}:{}",
-                group(line as usize),
-                group(column)
-            )))
             .child(
-                self.button(
+                toggle(
+                    "diffs",
+                    "Diffs only",
+                    self.diffs_only,
+                    "Hide lines that are equal   Alt+D",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_diffs_only(cx))),
+            )
+            .child(
+                toggle("wrap", "Wrap", self.wrap, "Wrap long lines   Alt+Z")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
+            )
+            .child(
+                toggle(
                     "whitespace",
-                    "Ignore whitespace",
+                    "Ignore spaces",
                     self.ignore_whitespace,
                     "Ignore spaces, tabs and line endings   Alt+W",
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_whitespace(window, cx))),
             )
-            .child(
-                self.button("wrap", "Wrap lines", self.wrap, "Wrap long lines   Alt+Z")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
-            )
+    }
+
+    /// Encoding, line endings and size of each file, below its text.
+    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (line, _) = self.sides[self.active].doc.line_number(self.caret.line);
+        let column = self.caret_column() + 1;
+        let caret = format!("{}:{}", group(line as usize), group(column));
+        let theme = self.theme;
+        div()
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .bg(theme.chrome)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_color(theme.muted)
+            .child(self.render_file_status(0, &caret, cx))
+            .child(div().flex_none().w(paint::CENTER))
+            .child(self.render_file_status(1, &caret, cx))
+    }
+
+    fn encoding_name(&self, s: usize) -> &'static str {
+        let side = &self.sides[s];
+        load::encoding_name(side.container, side.doc.codec)
+    }
+
+    fn render_file_status(
+        &self,
+        s: usize,
+        caret: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let side = &self.sides[s];
+        let row = div().flex().flex_1().min_w_0().h_full().items_center();
+        if side.is_unused() {
+            return row;
+        }
+        // What differs between the files, but not in their text, stands out.
+        let color = |differs: bool| {
+            if differs && self.comparing() {
+                theme.warning
+            } else {
+                theme.muted
+            }
+        };
+        let encoding = self.encoding_name(s);
+        let eol = |s: usize| if self.eol(s) == "\r\n" { "CRLF" } else { "LF" };
+        row.child(
+            div()
+                .relative()
+                .h_full()
+                .child(
+                    self.button(
+                        ("encoding", s),
+                        encoding,
+                        self.menu == Some(s),
+                        "Encoding · click to read the file in another one",
+                    )
+                    .when(self.menu != Some(s), |d| {
+                        d.text_color(color(encoding != self.encoding_name(1 - s)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let open = this.menu != Some(s) && this.sides[s].path.is_some();
+                        this.menu = open.then_some(s);
+                        cx.notify();
+                    })),
+                )
+                .when(self.menu == Some(s), |d| {
+                    d.child(deferred(self.render_encodings(s, cx)).with_priority(1))
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(8.))
+                .text_color(color(eol(0) != eol(1)))
+                .child(eol(s)),
+        )
+        .children(side.stamp.map(|stamp| {
+            let exact = format!("{} bytes on disk", group(stamp.len as usize));
+            div()
+                .id(("size", s))
+                .flex_none()
+                .px(px(8.))
+                .child(file_size(stamp.len))
+                .tooltip(move |_, cx| {
+                    let text = exact.clone().into();
+                    cx.new(|_| Hint { text, theme }).into()
+                })
+        }))
+        .child(div().flex_1())
+        .when(self.active == s, |d| {
+            d.child(div().flex_none().px(px(8.)).child(caret.to_owned()))
+        })
+    }
+
+    fn render_encodings(&self, s: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let chosen = self.sides[s].encoding;
+        let choices = std::iter::once(None).chain(Encoding::ALL.map(Some));
+        div()
+            .absolute()
+            .bottom(px(26.))
+            .left_0()
+            .w(px(140.))
+            .py(px(4.))
+            .bg(theme.chrome)
+            .border_1()
+            .border_color(theme.border)
+            .occlude()
+            .children(choices.enumerate().map(|(i, encoding)| {
+                let on = encoding == chosen;
+                div()
+                    .id(("choice", i))
+                    .px(px(9.))
+                    .py(px(4.))
+                    .text_color(if on { theme.accent } else { theme.text })
+                    .hover(|d| d.bg(theme.hover))
+                    .child(encoding.map_or("Auto", |e| e.name()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu = None;
+                        this.read_as(s, encoding, window, cx);
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    /// Reads a file again in another encoding; `None` recognizes it.
+    fn read_as(
+        &mut self,
+        side: usize,
+        encoding: Option<Encoding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sides[side].encoding == encoding {
+            return;
+        }
+        if let Some(path) = self.sides[side].path.clone() {
+            let mut files = [None, None];
+            files[side] = Some((path, encoding));
+            self.load(files, window, cx);
+        }
     }
 
     fn next_diff(&mut self, cx: &mut Context<Self>) {
@@ -1205,8 +1362,25 @@ fn group(n: usize) -> String {
     out
 }
 
+/// 1536 -> "1.5 KB"
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1024.;
+    let mut units = ["KB", "MB", "GB", "TB"].into_iter();
+    let mut unit = units.next().unwrap();
+    // 1023.95 would be shown as 1024.0.
+    while size >= 1023.95
+        && let Some(next) = units.next()
+    {
+        (size, unit) = (size / 1024., next);
+    }
+    format!("{size:.1} {unit}")
+}
+
 struct Hint {
-    text: &'static str,
+    text: SharedString,
     theme: Theme,
 }
 
@@ -1215,7 +1389,7 @@ impl Render for Hint {
         let text = if cfg!(target_os = "macos") {
             self.text.replace("Alt+", "⌥")
         } else {
-            self.text.to_owned()
+            self.text.to_string()
         };
         div()
             .px(px(8.))
@@ -1282,6 +1456,11 @@ impl Render for DiffView {
             .on_action(cx.listener(|this, _: &ToggleWhitespace, window, cx| {
                 this.toggle_whitespace(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleDiffsOnly, _, cx| this.toggle_diffs_only(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 if this.may_close(window, cx) {
                     window.remove_window()
@@ -1293,63 +1472,84 @@ impl Render for DiffView {
             }));
         root = edit::register_actions(root, cx);
 
-        root.child(
-            div()
-                .flex()
-                .flex_none()
-                .h(px(34.))
-                .bg(theme.chrome)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(self.render_header(0, cx))
-                .child(
-                    self.button("swap", "⇄", false, "Swap sides")
-                        .w(paint::CENTER)
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| this.swap(cx))),
-                )
-                .child(self.render_header(1, cx)),
-        )
-        .child(
-            div()
-                .id("panes")
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                    let mut delta = event.delta.pixel_delta(LINE_HEIGHT * 3.);
-                    if matches!(event.delta, ScrollDelta::Pixels(_)) {
-                        delta = event.delta.pixel_delta(LINE_HEIGHT);
-                    }
-                    if event.modifiers.shift && delta.x == px(0.) {
-                        delta = point(delta.y, px(0.));
-                    }
-                    this.scroll_by(-(delta.y / LINE_HEIGHT) as f64);
-                    this.scroll_sideways(-(delta.x / px(8.)));
-                    cx.notify();
-                }))
-                .child(
-                    canvas(
-                        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                        move |bounds, hitbox, window, cx| {
-                            paint::register_drag(&view, window);
-                            view.update(cx, |view, cx| view.paint(bounds, &hitbox, window, cx))
-                        },
+        root.child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(34.))
+                    .bg(theme.chrome)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(self.render_header(0, cx))
+                    .child(
+                        self.button("swap", "⇄", false, "Swap sides")
+                            .w(paint::CENTER)
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| this.swap(cx))),
                     )
-                    .size_full(),
-                )
-                .children(progress.map(|fraction| {
+                    .child(self.render_header(1, cx)),
+            )
+            .child(
+                div()
+                    .id("panes")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        let mut delta = event.delta.pixel_delta(LINE_HEIGHT * 3.);
+                        if matches!(event.delta, ScrollDelta::Pixels(_)) {
+                            delta = event.delta.pixel_delta(LINE_HEIGHT);
+                        }
+                        if event.modifiers.shift && delta.x == px(0.) {
+                            delta = point(delta.y, px(0.));
+                        }
+                        this.scroll_by(-(delta.y / LINE_HEIGHT) as f64);
+                        this.scroll_sideways(-(delta.x / px(8.)));
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                            },
+                            move |bounds, hitbox, window, cx| {
+                                paint::register_drag(&view, window);
+                                view.update(cx, |view, cx| view.paint(bounds, &hitbox, window, cx))
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .children(progress.map(|fraction| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h(px(2.))
+                            .w(relative(fraction.max(0.02)))
+                            .bg(theme.accent)
+                    })),
+            )
+            .child(self.render_status(cx))
+            .when(self.menu.is_some(), |d| {
+                // Takes the click that closes the list, wherever it is.
+                d.child(deferred(
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
-                        .h(px(2.))
-                        .w(relative(fraction.max(0.02)))
-                        .bg(theme.accent)
-                })),
-        )
-        .child(self.render_status(cx))
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                ))
+            })
     }
 }
 

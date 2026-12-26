@@ -4,6 +4,8 @@ use std::fs;
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
+use adiff::folds::Slot;
+
 use super::*;
 // `gpui::*` has its own `test`, which expands to the standard one.
 use core::prelude::v1::test;
@@ -308,4 +310,155 @@ fn an_interrupted_load_never_leaves_half_a_file(cx: &mut TestAppContext) {
     });
     app.cx.run_until_parked();
     assert_eq!(app.text(1), "a\n");
+}
+
+fn slots(app: &App) -> Vec<Slot> {
+    app.view.read_with(app.cx, |v, _| {
+        let folds = v.folds.as_ref().unwrap();
+        (0..folds.count()).map(|at| folds.slot(at)).collect()
+    })
+}
+
+#[gpui::test]
+fn shows_only_differences(cx: &mut TestAppContext) {
+    let left: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+    let right = left
+        .replace("line 100\n", "one\n")
+        .replace("line 500\n", "")
+        .replace("line 900\n", "nine\n");
+    let mut app = start(left.as_bytes(), right.as_bytes(), cx);
+    app.keys("alt-d");
+    assert_eq!(app.caret(), (0, 100, 0));
+    let expected = [
+        Slot::Fold(0..100),
+        Slot::Row(100),
+        Slot::Fold(101..500),
+        Slot::Row(500),
+        Slot::Fold(501..900),
+        Slot::Row(900),
+        Slot::Fold(901..1000),
+    ];
+    assert_eq!(slots(&app), expected);
+
+    // The caret skips what is hidden, also at both ends.
+    for (keys, line) in [
+        ("down", 500),
+        ("down", 900),
+        ("down", 900),
+        ("ctrl-home", 100),
+        ("left", 100),
+        ("ctrl-end", 900),
+        ("pageup", 100),
+        ("pagedown", 900),
+        ("up", 500),
+    ] {
+        app.keys(keys);
+        assert_eq!(app.caret().1, line, "after {keys}");
+        let shown = app.view.update(app.cx, |v, _| v.point_of(v.caret));
+        assert!(shown.is_some(), "after {keys}");
+    }
+    // The right side has no line there.
+    app.keys("f6 down up");
+    assert_eq!(app.caret(), (1, 100, 0));
+
+    // A line that becomes equal by typing stays while it is worked on.
+    app.keys("shift-end");
+    app.cx.simulate_input("line 100");
+    assert_eq!((app.hunks(), app.caret()), (2, (1, 100, 8)));
+    assert_eq!(slots(&app), expected);
+    app.cx.simulate_input("!");
+    app.keys("ctrl-z alt-down alt-right");
+    assert_eq!(app.hunks(), 2);
+    assert_eq!(slots(&app).len(), 7);
+
+    app.keys("alt-d");
+    assert!(app.view.read_with(app.cx, |v, _| v.folds.is_none()));
+    let shown = app.view.update(app.cx, |v, _| v.point_of(v.caret));
+    assert!(shown.is_some());
+    // Wrapped lines go together with it.
+    app.keys("alt-z alt-d ctrl-end");
+    assert!(
+        app.view
+            .update(app.cx, |v, _| v.point_of(v.caret))
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn compares_across_encodings(cx: &mut TestAppContext) {
+    let text = "첫째 줄\n둘째 줄\n";
+    let cp949 = Codec::EucKr.encode(text).unwrap();
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let marked = format!("\u{FEFF}{text}");
+    let mut app = start(&cp949, marked.as_bytes(), cx);
+    let names = |app: &App| {
+        app.view
+            .read_with(app.cx, |v, _| [0, 1].map(|s| v.encoding_name(s)))
+    };
+    assert_eq!((app.hunks(), names(&app)), (0, ["CP949", "UTF-8 BOM"]));
+
+    // Without a mark nothing tells that this is UTF-16.
+    fs::write(app.dir.path().join("left.txt"), &utf16).unwrap();
+    app.keys("f5");
+    app.cx.run_until_parked();
+    assert_ne!(app.hunks(), 0);
+    let view = app.view.clone();
+    let read_as = |app: &mut App, encoding| {
+        app.cx
+            .update(|window, cx| view.update(cx, |v, cx| v.read_as(0, Some(encoding), window, cx)));
+        app.cx.run_until_parked();
+    };
+    read_as(&mut app, Encoding::Utf16Le);
+    assert_eq!((app.hunks(), names(&app)), (0, ["UTF-16 LE", "UTF-8 BOM"]));
+
+    // The choice lasts when the file is read again, and saving keeps it.
+    app.cx.simulate_input("가");
+    app.keys("ctrl-s");
+    app.cx.run_until_parked();
+    let edited = format!("가{text}");
+    let raw: Vec<u8> = edited.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(app.on_disk("left.txt"), raw);
+    fs::write(app.dir.path().join("left.txt"), &utf16).unwrap();
+    app.keys("f5");
+    app.cx.run_until_parked();
+    assert_eq!((app.hunks(), names(&app)[0]), (0, "UTF-16 LE"));
+
+    // A choice that cannot be right leaves the file as it is.
+    fs::write(app.dir.path().join("left.txt"), b"odd").unwrap();
+    read_as(&mut app, Encoding::Utf16Be);
+    assert!(app.view.read_with(app.cx, |v, _| v.message.is_some()));
+    assert_eq!((app.text(0), names(&app)[0]), (text.into(), "UTF-16 LE"));
+}
+
+#[gpui::test]
+fn chooses_an_encoding_by_mouse(cx: &mut TestAppContext) {
+    let mut app = start("é\n".as_bytes(), "é\n".as_bytes(), cx);
+    let size = app.cx.update(|window, _| window.viewport_size());
+    let status = point(px(20.), size.height - px(13.));
+    app.cx.simulate_click(status, Modifiers::none());
+    assert_eq!(app.view.read_with(app.cx, |v, _| v.menu), Some(0));
+    app.keys("escape");
+    assert_eq!(app.view.read_with(app.cx, |v, _| v.menu), None);
+    app.cx.simulate_click(status, Modifiers::none());
+    // Clicking the button again closes the list.
+    app.cx.simulate_click(status, Modifiers::none());
+    assert_eq!(app.view.read_with(app.cx, |v, _| v.menu), None);
+    app.cx.simulate_click(status, Modifiers::none());
+    // The lowest entry.
+    let last = point(px(20.), size.height - px(26. + 14.));
+    app.cx.simulate_click(last, Modifiers::none());
+    app.cx.run_until_parked();
+    let state = app
+        .view
+        .read_with(app.cx, |v, _| (v.menu, v.message.is_some()));
+    assert_eq!(state, (None, true), "3 bytes are no UTF-16");
+}
+
+#[test]
+fn sizes_are_short() {
+    let sizes = [0, 1023, 1024, 1536, (1 << 20) - 1, 1 << 20, 5 << 30];
+    let expected = [
+        "0 B", "1023 B", "1.0 KB", "1.5 KB", "1.0 MB", "1.0 MB", "5.0 GB",
+    ];
+    assert_eq!(sizes.map(file_size), expected);
 }

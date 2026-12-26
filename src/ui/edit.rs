@@ -93,6 +93,7 @@ pub(super) fn register_actions(root: Div, cx: &mut Context<DiffView>) -> Div {
                 byte: 0,
             };
             this.anchor = this.caret;
+            this.goal_column = None;
             this.marked = None;
             this.reveal_caret();
             cx.notify();
@@ -243,11 +244,11 @@ impl DiffView {
                 let page = (self.geometry.visible_lines() as usize)
                     .saturating_sub(2)
                     .max(1);
-                let row = self.caret_row();
-                let row = match motion {
+                let row = self.view_of(self.caret_row());
+                let row = self.map_row(match motion {
                     Motion::PageUp => row.saturating_sub(page),
                     _ => row + page,
-                };
+                });
                 let column = layout.column(byte);
                 let column = *self.goal_column.get_or_insert(column) as f32;
                 let line = self.line_near(row);
@@ -276,9 +277,36 @@ impl DiffView {
         self.caret = match motion {
             Motion::Left if !select && !selection.is_empty() => selection.start,
             Motion::Right if !select && !selection.is_empty() => selection.end,
-            _ => self.target(motion),
+            _ => {
+                let target = self.target(motion);
+                self.skip_hidden(target, motion)
+            }
         };
         self.after_move(select, cx);
+    }
+
+    /// Moves on to the next line shown when a motion ends in a hidden one.
+    fn skip_hidden(&mut self, to: TextPos, motion: Motion) -> TextPos {
+        let row = self.map.row_of(self.active, to.line);
+        let Some(folds) = self.folds.as_ref().filter(|f| f.hides(row)) else {
+            return to;
+        };
+        let back = to < self.caret || matches!(motion, Motion::FileEnd);
+        let Some(line) = folds.nearest_line(&self.map, self.active, row, back) else {
+            return self.caret;
+        };
+        let layout = self.line_layout(self.active, line);
+        let column = self.goal_column.unwrap_or(0) as f32;
+        let byte = match motion {
+            Motion::Up => layout.byte_at(layout.rows() - 1, column),
+            Motion::Down | Motion::PageUp | Motion::PageDown => layout.byte_at(0, column),
+            Motion::FileStart => 0,
+            Motion::FileEnd => layout.text().len(),
+            _ if line == self.caret.line => return self.caret,
+            Motion::Left | Motion::WordLeft => layout.text().len(),
+            _ => 0,
+        };
+        TextPos { line, byte }
     }
 
     fn after_move(&mut self, select: bool, cx: &mut Context<Self>) {
@@ -368,6 +396,7 @@ impl DiffView {
     /// The nearest caret position on the active side.
     fn position_at(&mut self, position: Point<Pixels>) -> TextPos {
         let (row, sub) = self.row_at(position.y);
+        let row = self.map_row(row);
         let line = self.line_near(row);
         if self.map.row(row).lines[self.active] != Some(line) {
             return TextPos { line, byte: 0 };
@@ -557,13 +586,13 @@ impl DiffView {
     }
 
     fn after_edit(&mut self, side: usize, caret: TextPos, cx: &mut Context<Self>) {
-        self.contents_changed();
         self.active = side;
         self.caret = caret;
         self.caret.line = self.caret.line.min(self.last_line());
         self.anchor = self.caret;
         self.goal_column = None;
         self.marked = None;
+        self.contents_changed(Some(self.caret_row()));
         self.reveal_caret();
         cx.notify();
     }

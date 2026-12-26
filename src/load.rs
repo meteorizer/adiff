@@ -50,7 +50,7 @@ impl Progress {
 /// Tells whether a file on disk is still the one that was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
-    len: u64,
+    pub len: u64,
     modified: Option<SystemTime>,
 }
 
@@ -68,48 +68,129 @@ impl Stamp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Container {
     Plain,
+    /// UTF-8 behind a byte order mark, which is not part of the text.
+    Utf8Bom,
+    Utf16 {
+        big: bool,
+        bom: bool,
+    },
+}
+
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// What the user can choose when the encoding was not recognized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    Cp949,
+    Windows1252,
     Utf16Le,
     Utf16Be,
 }
 
+impl Encoding {
+    pub const ALL: [Encoding; 5] = [
+        Encoding::Utf8,
+        Encoding::Cp949,
+        Encoding::Windows1252,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => Codec::Utf8.name(),
+            Encoding::Cp949 => Codec::EucKr.name(),
+            Encoding::Windows1252 => Codec::Latin1.name(),
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// Name of the encoding a file has on disk.
+pub fn encoding_name(container: Container, codec: Codec) -> &'static str {
+    match container {
+        Container::Plain => codec.name(),
+        Container::Utf8Bom => "UTF-8 BOM",
+        Container::Utf16 { big: false, .. } => Encoding::Utf16Le.name(),
+        Container::Utf16 { big: true, .. } => Encoding::Utf16Be.name(),
+    }
+}
+
 pub struct Opened {
     pub source: Arc<Source>,
+    /// Where the text starts in the source, after a byte order mark.
+    pub start: usize,
     pub codec: Codec,
     pub container: Container,
     pub stamp: Stamp,
 }
 
-pub fn open(path: &Path) -> Result<Opened> {
+/// Recognizes UTF-16 without a byte order mark by the zero bytes of its ASCII
+/// characters. Returns whether it is big-endian.
+fn guess_utf16(head: &[u8]) -> Option<bool> {
+    let head = &head[..head.len() & !1];
+    if head.len() < 4 {
+        return None;
+    }
+    let zeros = [0, 1].map(|i| head[i..].iter().step_by(2).filter(|b| **b == 0).count());
+    let big = zeros[0] > zeros[1];
+    let text = head.as_chunks::<2>().0.iter().all(|pair| {
+        let unit = if big {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        };
+        unit >= 0x20 || matches!(unit, 0x09..=0x0D)
+    });
+    (text && zeros[!big as usize] * 2 > head.len() / 2).then_some(big)
+}
+
+/// Opens a file in the given encoding, or in the one it appears to have.
+pub fn open(path: &Path, encoding: Option<Encoding>) -> Result<Opened> {
     let meta = fs::metadata(path).with_context(|| format!("{}", path.display()))?;
     if meta.is_dir() {
         bail!("{} is a folder", path.display());
     }
-    let mut file = File::open(path).with_context(|| format!("{}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("{}", path.display()))?;
     let stamp = Stamp::of(path)?;
 
-    let mut bom = [0; 2];
-    let container = match file.read_exact(&mut bom) {
-        Ok(()) if bom == [0xFF, 0xFE] => Container::Utf16Le,
-        Ok(()) if bom == [0xFE, 0xFF] => Container::Utf16Be,
-        _ => Container::Plain,
+    let mut head = Vec::new();
+    (&file).take(4096).read_to_end(&mut head)?;
+    let boms = [
+        head.starts_with(&[0xFF, 0xFE]),
+        head.starts_with(&[0xFE, 0xFF]),
+    ];
+    let (utf16, certain) = match encoding {
+        Some(Encoding::Utf16Le) => (Some(false), true),
+        Some(Encoding::Utf16Be) => (Some(true), true),
+        Some(_) => (None, true),
+        None if boms[0] || boms[1] => (Some(boms[1]), true),
+        None => (guess_utf16(&head), false),
     };
-    if container != Container::Plain {
+    if let Some(big) = utf16 {
         // Line breaks are not single bytes in UTF-16, so it is converted once.
         let raw = fs::read(path)?;
-        let encoding = match container {
-            Container::Utf16Le => encoding_rs::UTF_16LE,
-            _ => encoding_rs::UTF_16BE,
+        let bom = boms[big as usize];
+        let from = if big {
+            encoding_rs::UTF_16BE
+        } else {
+            encoding_rs::UTF_16LE
         };
-        let (text, _, broken) = encoding.decode(&raw);
-        if broken || raw.len() % 2 != 0 {
+        let (text, broken) = from.decode_without_bom_handling(&raw[if bom { 2 } else { 0 }..]);
+        if !broken && raw.len() % 2 == 0 {
+            return Ok(Opened {
+                source: Arc::new(Source::Memory(text.into_owned().into_bytes())),
+                start: 0,
+                codec: Codec::Utf8,
+                container: Container::Utf16 { big, bom },
+                stamp,
+            });
+        }
+        if certain {
             bail!("{} is not valid UTF-16", path.display());
         }
-        return Ok(Opened {
-            source: Arc::new(Source::Memory(text.into_owned().into_bytes())),
-            codec: Codec::Utf8,
-            container,
-            stamp,
-        });
     }
 
     let source = if meta.len() <= READ_LIMIT {
@@ -121,15 +202,34 @@ pub fn open(path: &Path) -> Result<Opened> {
         Source::Mapped(unsafe { memmap2::Mmap::map(&file) }?)
     };
     let sample = &source.bytes()[..source.bytes().len().min(PREVIEW)];
+    let marked = sample.starts_with(UTF8_BOM);
+    let codec = match encoding {
+        Some(Encoding::Cp949) => Codec::EucKr,
+        Some(Encoding::Windows1252) => Codec::Latin1,
+        Some(_) => Codec::Utf8,
+        None if marked => Codec::Utf8,
+        None => Codec::detect(sample),
+    };
+    let marked = marked && codec == Codec::Utf8;
     Ok(Opened {
-        codec: Codec::detect(sample),
+        codec,
+        start: if marked { UTF8_BOM.len() } else { 0 },
         source: Arc::new(source),
-        container,
+        container: if marked {
+            Container::Utf8Bom
+        } else {
+            Container::Plain
+        },
         stamp,
     })
 }
 
 impl Opened {
+    /// Bytes of text, as the finished document will have.
+    pub fn text_len(&self) -> u64 {
+        (self.source.bytes().len() - self.start) as u64
+    }
+
     /// The first few hundred kilobytes, available without indexing the file.
     pub fn preview(&self) -> Document {
         let buf = self.source.bytes();
@@ -225,7 +325,7 @@ impl<'a> Scan<'a> {
         Scan {
             opened,
             hasher,
-            at: 0,
+            at: opened.start,
             out: Vec::new(),
             hashes: Vec::new(),
         }
@@ -236,7 +336,7 @@ impl<'a> Scan<'a> {
         let start = self.at;
         self.at = text::line_end(buf, start, self.opened.codec);
         let (hash, core) = self.hasher.hash(&buf[start..self.at]);
-        let physical = start == 0 || buf[start - 1] == b'\n';
+        let physical = start == self.opened.start || buf[start - 1] == b'\n';
         Line {
             start,
             hash,
@@ -300,15 +400,20 @@ pub fn save(doc: &Document, container: Container, path: &Path) -> Result<Stamp> 
         let mut out = io::BufWriter::with_capacity(1 << 20, File::create(&temp)?);
         match container {
             Container::Plain => doc.write_to(&mut out)?,
-            Container::Utf16Le | Container::Utf16Be => {
-                let little = container == Container::Utf16Le;
-                out.write_all(if little { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] })?;
+            Container::Utf8Bom => {
+                out.write_all(UTF8_BOM)?;
+                doc.write_to(&mut out)?
+            }
+            Container::Utf16 { big, bom } => {
+                if bom {
+                    out.write_all(if big { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] })?;
+                }
                 for block in doc.blocks() {
                     for unit in std::str::from_utf8(block.piece.bytes())?.encode_utf16() {
-                        out.write_all(&if little {
-                            unit.to_le_bytes()
-                        } else {
+                        out.write_all(&if big {
                             unit.to_be_bytes()
+                        } else {
+                            unit.to_le_bytes()
                         })?;
                     }
                 }
@@ -341,6 +446,7 @@ mod tests {
         Opened {
             codec: Codec::detect(&bytes),
             source: Arc::new(Source::Memory(bytes)),
+            start: 0,
             container: Container::Plain,
             stamp: Stamp {
                 len: 0,
@@ -380,7 +486,7 @@ mod tests {
         let path = dir.path().join("big.txt");
         let original = b"some line of text\n".repeat(1 << 20);
         fs::write(&path, &original).unwrap();
-        let opened = open(&path).unwrap();
+        let opened = open(&path, None).unwrap();
         assert!(matches!(*opened.source, Source::Mapped(_)));
         let (mut doc, _) = opened.index(&Progress::default()).unwrap();
         for round in 0..3 {
@@ -401,10 +507,42 @@ mod tests {
         let mut raw = vec![0xFF, 0xFE];
         raw.extend("한글\r\nabc\r\n".encode_utf16().flat_map(u16::to_le_bytes));
         fs::write(&path, &raw).unwrap();
-        let opened = open(&path).unwrap();
+        let opened = open(&path, None).unwrap();
         let (doc, _) = opened.index(&Progress::default()).unwrap();
         assert_eq!(doc.line(0), "한글\r\n".as_bytes());
         save(&doc, opened.container, &path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn byte_order_marks_and_guesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let utf8 = Codec::Utf8;
+        let cases = [
+            // A mark is no part of the text, but stays in the file.
+            ("\u{FEFF}한글\nb\n".as_bytes().to_vec(), None, "UTF-8 BOM"),
+            (utf16("plain text 한글\nb\n"), None, "UTF-16 BE"),
+            // Nothing tells what this is, so the user has to.
+            (utf16("한글\nb\n"), Some(Encoding::Utf16Be), "UTF-16 BE"),
+        ];
+        for (raw, encoding, name) in cases {
+            fs::write(&path, &raw).unwrap();
+            let opened = open(&path, encoding).unwrap();
+            assert_eq!(encoding_name(opened.container, opened.codec), name);
+            let (doc, _) = opened.index(&Progress::default()).unwrap();
+            assert_eq!(doc.byte_len(), opened.text_len());
+            assert!(doc.line(0).ends_with("한글\n".as_bytes()));
+            assert_eq!(doc.codec, utf8);
+            save(&doc, opened.container, &path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        // Binary data that merely has zeros is not converted.
+        fs::write(&path, [1, 0, 2, 0, 0, 0xD8, 3, 0]).unwrap();
+        assert_eq!(open(&path, None).unwrap().container, Container::Plain);
+        fs::write(&path, b"odd").unwrap();
+        assert!(open(&path, Some(Encoding::Utf16Le)).is_err());
     }
 }

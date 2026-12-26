@@ -535,7 +535,7 @@ impl Alignment {
     }
 
     /// Rows that hold real lines.
-    fn body(&self) -> usize {
+    pub fn body(&self) -> usize {
         match self.hunks.last() {
             None => self.lines[0],
             Some(h) => {

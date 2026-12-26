@@ -14,6 +14,7 @@ const USAGE: &str = "Usage: adiff [LEFT [RIGHT]]
 Compares two text files side by side and lets you edit both.
 
       --wrap               wrap long lines
+  -d, --diffs-only         hide lines that are equal
   -w, --ignore-whitespace  ignore spaces, tabs and line endings
       --timing             print start-up and frame times to stderr
   -V, --version            print the version";
@@ -25,6 +26,7 @@ fn main() {
         match arg.to_str() {
             Some("--timing") => options.timing = Some(started),
             Some("--wrap") => options.wrap = true,
+            Some("--diffs-only" | "-d") => options.diffs_only = true,
             Some("--ignore-whitespace" | "-w") => options.ignore_whitespace = true,
             Some("--version" | "-V") => return println!("adiff {}", env!("CARGO_PKG_VERSION")),
             Some("--help" | "-h") => return println!("{USAGE}"),

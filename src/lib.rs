@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod doc;
+pub mod folds;
 pub mod layout;
 pub mod load;
 pub mod text;
