@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  # The "Run workflow" button: macOS only, whose minutes cost ten times as much.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest"]' || '["windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
