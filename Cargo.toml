@@ -29,6 +29,9 @@ unicode-segmentation = "1"
 gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
 
+[build-dependencies]
+embed-resource = "3"
+
 # Dependencies are optimized even in dev builds: an unoptimized diff engine or
 # renderer is too slow to judge anything by.
 [profile.dev.package."*"]

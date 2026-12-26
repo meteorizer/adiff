@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <defs>
+    <linearGradient id="flow" gradientUnits="userSpaceOnUse" x1="2" y1="0" x2="14" y2="0">
+      <stop offset="0" stop-color="#FF5C5C"/>
+      <stop offset=".34" stop-color="#FF6B57"/>
+      <stop offset=".5" stop-color="#F2B84B"/>
+      <stop offset=".66" stop-color="#3FD07A"/>
+      <stop offset="1" stop-color="#2FC46C"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3" fill="#1A1E26"/>
+  <g fill="#8D97A8">
+    <rect x="2" y="3" width="5" height="1"/>
+    <rect x="9" y="3" width="5" height="1"/>
+    <rect x="2" y="10" width="5" height="1"/>
+    <rect x="2" y="12" width="5" height="1"/>
+    <rect x="9" y="12" width="5" height="1"/>
+  </g>
+  <path d="M2 5H14V11H9C8 11 8 8 7 8H2Z" fill="url(#flow)"/>
+</svg>

@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="96" alt="">
+
 # adiff
 
 수 GB 파일도 바로 열리는 미니멀한 좌우 비교·병합 도구. Rust + [GPUI](https://gpui.rs), Windows / macOS / Linux.

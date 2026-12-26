@@ -96,6 +96,7 @@ name = "adiff"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "encoding_rs",
  "gpui",
  "gpui_platform",
