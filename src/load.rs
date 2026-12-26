@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
 use crate::{
-    diff::{LineHasher, chain},
+    diff::{Ignore, LineHasher, chain},
     doc::{BLOCK_BYTES, Block, Document, Piece, Source},
     text::{self, Codec},
 };
@@ -233,7 +233,7 @@ impl Opened {
     /// The first few hundred kilobytes, available without indexing the file.
     pub fn preview(&self) -> Document {
         let buf = self.source.bytes();
-        let mut scan = Scan::new(self, LineHasher::new(self.codec, false));
+        let mut scan = Scan::new(self, LineHasher::new(self.codec, Ignore::default()));
         while scan.at < buf.len().min(PREVIEW) {
             scan.block();
         }
@@ -271,7 +271,7 @@ impl Opened {
     fn index_segment(&self, start: usize, progress: &Progress) -> Result<(Vec<Block>, Vec<u64>)> {
         let buf = self.source.bytes();
         let end = (start + SEGMENT).min(buf.len());
-        let mut scan = Scan::new(self, LineHasher::new(self.codec, false));
+        let mut scan = Scan::new(self, LineHasher::new(self.codec, Ignore::default()));
         if start > 0 {
             let Some(newline) = memchr::memchr(b'\n', &buf[start - 1..end]) else {
                 return Ok(Default::default());
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(hashes.len(), doc.blocks().len());
         assert!(bytes(&doc) == data);
         // The same blocks as one thread would have found.
-        let mut scan = Scan::new(&opened, LineHasher::new(Codec::Utf8, false));
+        let mut scan = Scan::new(&opened, LineHasher::new(Codec::Utf8, Ignore::default()));
         while scan.at < data.len() {
             scan.block();
         }

@@ -238,6 +238,27 @@ pub fn trim_eol(line: &[u8]) -> &[u8] {
     }
 }
 
+/// Whole lines with all their line breaks turned into `eol`.
+pub fn with_eol<'a>(raw: &'a [u8], eol: &str) -> Cow<'a, [u8]> {
+    // No supported encoding uses these bytes inside another character.
+    let crlf = eol == "\r\n";
+    let differs = |i: usize| (i > 0 && raw[i - 1] == b'\r') != crlf;
+    if !memchr::memchr_iter(b'\n', raw).any(differs) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 16);
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        match line.strip_suffix(b"\n") {
+            Some(text) => {
+                out.extend_from_slice(text.strip_suffix(b"\r").unwrap_or(text));
+                out.extend_from_slice(eol.as_bytes());
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Bytes of one encoding re-encoded for a file in another one.
 pub fn transcode(raw: &[u8], from: Codec, to: Codec) -> Option<Cow<'_, [u8]>> {
     if from == to || raw.is_ascii() {
@@ -249,6 +270,14 @@ pub fn transcode(raw: &[u8], from: Codec, to: Codec) -> Option<Cow<'_, [u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_line_breaks() {
+        let mixed = b"a\r\nb\n\r\n\nc\rd";
+        assert_eq!(*with_eol(mixed, "\n"), *b"a\nb\n\n\nc\rd");
+        assert_eq!(*with_eol(mixed, "\r\n"), *b"a\r\nb\r\n\r\n\r\nc\rd");
+        assert!(matches!(with_eol(b"a\r\n", "\r\n"), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn decodes_and_maps_cp949() {

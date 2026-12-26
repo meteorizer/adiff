@@ -543,7 +543,7 @@ impl DiffView {
             side,
             done.change,
             [&self.sides[0].doc, &self.sides[1].doc],
-            self.ignore_whitespace,
+            self.ignore,
         );
         self.revisions += 1;
         let this = &mut self.sides[side];
@@ -630,7 +630,7 @@ impl DiffView {
             step.side,
             done.change,
             [&self.sides[0].doc, &self.sides[1].doc],
-            self.ignore_whitespace,
+            self.ignore,
         );
         self.sides[step.side].revision = step.revisions[to];
         self.after_edit(step.side, step.carets[to], cx);

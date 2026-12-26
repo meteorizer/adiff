@@ -33,17 +33,32 @@ pub fn chain(hash: u64, line: u64) -> u64 {
     (hash.rotate_left(23) ^ line).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Differences that do not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ignore {
+    /// CRLF or LF.
+    pub eol: bool,
+    /// Any white space, line endings included.
+    pub spaces: bool,
+}
+
+impl Ignore {
+    pub fn line_ends(self) -> bool {
+        self.eol || self.spaces
+    }
+}
+
 pub struct LineHasher {
     codec: Codec,
-    ignore_whitespace: bool,
+    ignore: Ignore,
     scratch: Vec<u8>,
 }
 
 impl LineHasher {
-    pub fn new(codec: Codec, ignore_whitespace: bool) -> Self {
+    pub fn new(codec: Codec, ignore: Ignore) -> Self {
         LineHasher {
             codec,
-            ignore_whitespace,
+            ignore,
             scratch: Vec::new(),
         }
     }
@@ -71,7 +86,7 @@ impl LineHasher {
         let core = rest.trim_ascii_end();
         let trail = &rest[core.len()..];
         let core_hash = xxh3_64(core);
-        if self.ignore_whitespace {
+        if self.ignore.spaces {
             if !core.iter().any(u8::is_ascii_whitespace) {
                 return (core_hash, core_hash);
             }
@@ -79,6 +94,21 @@ impl LineHasher {
             self.scratch
                 .extend(core.iter().filter(|b| !b.is_ascii_whitespace()));
             return (xxh3_64(&self.scratch), core_hash);
+        }
+        // The line break of a blank line is part of its leading white space.
+        let (mut lead, mut trail) = (lead, trail);
+        let end = if core.is_empty() {
+            &mut lead
+        } else {
+            &mut trail
+        };
+        if self.ignore.eol
+            && let Some(spaces) = end.strip_suffix(b"\r\n")
+        {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(spaces);
+            self.scratch.push(b'\n');
+            *end = &self.scratch;
         }
         let mut hash = core_hash;
         if !lead.is_empty() {
@@ -116,12 +146,12 @@ impl Hunk {
 }
 
 /// Hashes the blocks of a document as they are now.
-fn hash_blocks(doc: &Document, ignore_whitespace: bool, progress: &Progress) -> Result<Vec<u64>> {
+fn hash_blocks(doc: &Document, ignore: Ignore, progress: &Progress) -> Result<Vec<u64>> {
     doc.blocks()
         .par_iter()
         .with_min_len(16)
         .map_init(
-            || LineHasher::new(doc.codec, ignore_whitespace),
+            || LineHasher::new(doc.codec, ignore),
             |hasher, block| {
                 progress.check()?;
                 let bytes = block.piece.bytes();
@@ -137,13 +167,13 @@ fn hash_blocks(doc: &Document, ignore_whitespace: bool, progress: &Progress) -> 
 pub fn compare(
     docs: [&Document; 2],
     known: [Option<Vec<u64>>; 2],
-    ignore_whitespace: bool,
+    ignore: Ignore,
     progress: &Progress,
 ) -> Result<Vec<Hunk>> {
     let [known_a, known_b] = known;
     let hashes = |doc, known: Option<Vec<u64>>| match known {
-        Some(h) if !ignore_whitespace => Ok(h),
-        _ => hash_blocks(doc, ignore_whitespace, progress),
+        Some(h) if ignore == Ignore::default() => Ok(h),
+        _ => hash_blocks(doc, ignore, progress),
     };
     let a = hashes(docs[0], known_a)?;
     let b = hashes(docs[1], known_b)?;
@@ -165,7 +195,7 @@ pub fn compare(
                 let blocks = gap.lines(side);
                 starts[side][blocks.start]..starts[side][blocks.end]
             };
-            diff_lines(docs, [line(0), line(1)], ignore_whitespace, progress)
+            diff_lines(docs, [line(0), line(1)], ignore, progress)
         })
         .collect::<Result<_>>()?;
     Ok(join(hunks.into_iter().flatten()))
@@ -413,7 +443,7 @@ impl Hasher for Identity {
 fn diff_lines(
     docs: [&Document; 2],
     lines: [Range<usize>; 2],
-    ignore_whitespace: bool,
+    ignore: Ignore,
     progress: &Progress,
 ) -> Result<Vec<Hunk>> {
     let [a, b] = lines;
@@ -425,7 +455,7 @@ fn diff_lines(
         });
     }
     let hashes = |doc: &Document, range: Range<usize>| {
-        let mut hasher = LineHasher::new(doc.codec, ignore_whitespace);
+        let mut hasher = LineHasher::new(doc.codec, ignore);
         let mut out = Vec::with_capacity(range.len());
         doc.for_lines(range, |_, l| out.push(hasher.hash(l).0));
         out
@@ -616,13 +646,7 @@ impl Alignment {
     }
 
     /// Updates the alignment after an edit by comparing only its surroundings.
-    pub fn apply(
-        &mut self,
-        side: usize,
-        change: Change,
-        docs: [&Document; 2],
-        ignore_whitespace: bool,
-    ) {
+    pub fn apply(&mut self, side: usize, change: Change, docs: [&Document; 2], ignore: Ignore) {
         let other = 1 - side;
         let delta = change.new as i64 - change.old as i64;
         let mut region = self.region(side, change, CONTEXT);
@@ -642,8 +666,7 @@ impl Alignment {
                 vec![]
             }
         } else {
-            diff_lines(docs, lines, ignore_whitespace, &Progress::default())
-                .expect("only cancellation fails")
+            diff_lines(docs, lines, ignore, &Progress::default()).expect("only cancellation fails")
         };
         let first = touched.start;
         let rest = first + new.len();
@@ -815,7 +838,7 @@ mod tests {
             let hunks = compare(
                 [&docs[0], &docs[1]],
                 [None, None],
-                false,
+                Ignore::default(),
                 &Progress::default(),
             )
             .unwrap();
@@ -835,7 +858,7 @@ mod tests {
                     let new = "typed\n".repeat(rng.next(3));
                     docs[side].replace_lines(from..to, vec![new.into_bytes().into()])
                 };
-                map.apply(side, change.change, [&docs[0], &docs[1]], false);
+                map.apply(side, change.change, [&docs[0], &docs[1]], Ignore::default());
                 check(&map, &docs[0], &docs[1]);
             }
         }
@@ -851,7 +874,13 @@ mod tests {
         let mut b: Vec<String> = (0..5000).map(|i| line(i, 9)).collect();
         b.extend((0..n).map(|i| line(i, (i % 3 == 0) as u32)));
         let (a, b) = (doc(&a), doc(&b));
-        let hunks = compare([&a, &b], [None, None], false, &Progress::default()).unwrap();
+        let hunks = compare(
+            [&a, &b],
+            [None, None],
+            Ignore::default(),
+            &Progress::default(),
+        )
+        .unwrap();
         let changed: usize = hunks.iter().map(|h| h.lines(0).len()).sum();
         assert_eq!(changed, n.div_ceil(3));
         check(&Alignment::new(hunks, [&a, &b]), &a, &b);
@@ -890,17 +919,22 @@ mod tests {
         let p = Progress::default();
         let a = Document::from_bytes(b"if x:\n\tgo( 1 )\n", Codec::Utf8);
         let b = Document::from_bytes(b"if x:\r\n    go(1)\r\n", Codec::Utf8);
-        assert_eq!(compare([&a, &b], [None, None], false, &p).unwrap().len(), 1);
-        assert!(
-            compare([&a, &b], [None, None], true, &p)
-                .unwrap()
-                .is_empty()
-        );
+        let hunks = |a: &Document, b: &Document, eol, spaces| {
+            let ignore = Ignore { eol, spaces };
+            compare([a, b], [None, None], ignore, &p).unwrap()
+        };
+        assert_eq!(hunks(&a, &b, false, false).len(), 1);
+        assert!(hunks(&a, &b, false, true).is_empty());
+        // Without line endings the indentation still counts.
+        assert_eq!(hunks(&a, &b, true, false), [Hunk::new(1..2, 1..2)]);
+        let c = Document::from_bytes(b"x \r\n\r\ny", Codec::Utf8);
+        let d = Document::from_bytes(b"x \n\ny\n", Codec::Utf8);
+        assert_eq!(hunks(&c, &d, true, false), [Hunk::new(2..3, 2..3)]);
 
         let utf8 = Document::from_bytes("가나다\n라마\n".as_bytes(), Codec::Utf8);
         let raw = Codec::EucKr.encode("가나다\n라바\n").unwrap();
         let cp949 = Document::from_bytes(&raw, Codec::EucKr);
-        let hunks = compare([&utf8, &cp949], [None, None], false, &p).unwrap();
+        let hunks = hunks(&utf8, &cp949, false, false);
         assert_eq!(hunks, [Hunk::new(1..2, 1..2)]);
     }
 

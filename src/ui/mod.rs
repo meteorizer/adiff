@@ -8,6 +8,7 @@ mod tests;
 mod theme;
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
@@ -17,7 +18,7 @@ use std::{
 };
 
 use adiff::{
-    diff::{Alignment, Hunk, compare, refine},
+    diff::{Alignment, Hunk, Ignore, compare, refine},
     doc::Document,
     folds::Folds,
     layout::LineLayout,
@@ -41,6 +42,7 @@ actions!(
         CopyToLeft,
         ToggleWrap,
         ToggleWhitespace,
+        ToggleEol,
         ToggleDiffsOnly,
         Dismiss,
         Undo,
@@ -115,6 +117,7 @@ pub fn bind_keys(cx: &mut App) {
         key("alt-left", CopyToLeft),
         key("alt-z", ToggleWrap),
         key("alt-w", ToggleWhitespace),
+        key("alt-e", ToggleEol),
         key("alt-d", ToggleDiffsOnly),
         key("escape", Dismiss),
         key("f6", SwitchSide),
@@ -278,7 +281,7 @@ pub struct Options {
     pub paths: Vec<PathBuf>,
     pub wrap: bool,
     pub diffs_only: bool,
-    pub ignore_whitespace: bool,
+    pub ignore: Ignore,
     /// Print times relative to this.
     pub timing: Option<std::time::Instant>,
 }
@@ -294,7 +297,7 @@ pub struct DiffView {
     message: Option<SharedString>,
 
     wrap: bool,
-    ignore_whitespace: bool,
+    ignore: Ignore,
     diffs_only: bool,
     /// Present while only differences are shown.
     folds: Option<Folds>,
@@ -357,7 +360,7 @@ impl DiffView {
             job: None,
             message: None,
             wrap: options.wrap,
-            ignore_whitespace: options.ignore_whitespace,
+            ignore: options.ignore,
             diffs_only: options.diffs_only,
             folds: None,
             menu: None,
@@ -460,7 +463,7 @@ impl DiffView {
             }
         }
         let keep = [0, 1].map(|s| self.sides[s].doc.clone());
-        let ignore_whitespace = self.ignore_whitespace;
+        let ignore = self.ignore;
         let progress = Arc::new(Progress::default());
         self.cancel_job();
         self.message = None;
@@ -483,7 +486,7 @@ impl DiffView {
                 let hunks = compare(
                     [&docs[0], &docs[1]],
                     [None, None],
-                    ignore_whitespace,
+                    ignore,
                     &Progress::default(),
                 )?;
                 let map = Alignment::new(hunks, [&docs[0], &docs[1]]);
@@ -547,7 +550,7 @@ impl DiffView {
                             hashes[s] = Some(h);
                         }
                     }
-                    let hunks = compare([&docs[0], &docs[1]], hashes, ignore_whitespace, &shared)?;
+                    let hunks = compare([&docs[0], &docs[1]], hashes, ignore, &shared)?;
                     let map = Alignment::new(hunks, [&docs[0], &docs[1]]);
                     anyhow::Ok((docs, map))
                 })
@@ -574,7 +577,7 @@ impl DiffView {
     fn compare_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_job();
         let docs = [0, 1].map(|s| self.sides[s].doc.clone());
-        let ignore_whitespace = self.ignore_whitespace;
+        let ignore = self.ignore;
         let progress = Arc::new(Progress::default());
         progress
             .total
@@ -582,7 +585,7 @@ impl DiffView {
         let shared = progress.clone();
         let work = cx.background_spawn(async move {
             let docs = [&docs[0], &docs[1]];
-            let hunks = compare(docs, [None, None], ignore_whitespace, &shared)?;
+            let hunks = compare(docs, [None, None], ignore, &shared)?;
             anyhow::Ok(Alignment::new(hunks, docs))
         });
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -934,6 +937,16 @@ impl DiffView {
             };
             pieces = converted;
         }
+        // Line endings that do not count as different must not get mixed up.
+        // Otherwise they are what is being copied.
+        let eol = self.eol(to);
+        if self.ignore.line_ends() {
+            for piece in &mut pieces {
+                if let Cow::Owned(bytes) = text::with_eol(piece.bytes(), eol) {
+                    *piece = bytes.into();
+                }
+            }
+        }
         // Appending after a last line that only counts as equal because
         // whitespace is ignored: it still lacks its line break.
         let at = hunk.lines(to);
@@ -943,7 +956,7 @@ impl DiffView {
             && hunk.lines(from).start > 0
             && source.line(hunk.lines(from).start - 1).ends_with(b"\n")
         {
-            pieces.insert(0, self.eol(from).as_bytes().to_vec().into());
+            pieces.insert(0, eol.as_bytes().to_vec().into());
         }
         let caret = TextPos {
             line: at.start,
@@ -983,9 +996,14 @@ impl DiffView {
         cx.notify();
     }
 
-    fn toggle_whitespace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_ignore(
+        &mut self,
+        toggle: fn(&mut Ignore),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.job.is_none() {
-            self.ignore_whitespace = !self.ignore_whitespace;
+            toggle(&mut self.ignore);
             self.compare_again(window, cx);
         }
     }
@@ -1121,9 +1139,9 @@ impl DiffView {
         // Otherwise it is a riddle why lines that look the same are not.
         let eol_hint = (self.comparing()
             && self.job.is_none()
-            && !self.ignore_whitespace
+            && !self.ignore.line_ends()
             && self.eol(0) != self.eol(1))
-        .then(|| "Line endings differ · Alt+W to ignore".into());
+        .then(|| "Line endings differ · Alt+E to ignore".into());
         let toggle = |id: &'static str, label: &'static str, on: bool, hint: &'static str| {
             self.button(id, label, on, hint)
                 .border_l_1()
@@ -1172,12 +1190,25 @@ impl DiffView {
             )
             .child(
                 toggle(
+                    "eol",
+                    "Ignore EOL",
+                    self.ignore.line_ends(),
+                    "Ignore CRLF and LF line endings   Alt+E",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_ignore(|i| i.eol = !i.eol, window, cx)
+                })),
+            )
+            .child(
+                toggle(
                     "whitespace",
                     "Ignore spaces",
-                    self.ignore_whitespace,
+                    self.ignore.spaces,
                     "Ignore spaces, tabs and line endings   Alt+W",
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_whitespace(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_ignore(|i| i.spaces = !i.spaces, window, cx)
+                })),
             )
     }
 
@@ -1454,7 +1485,10 @@ impl Render for DiffView {
             }))
             .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| this.toggle_wrap(cx)))
             .on_action(cx.listener(|this, _: &ToggleWhitespace, window, cx| {
-                this.toggle_whitespace(window, cx)
+                this.toggle_ignore(|i| i.spaces = !i.spaces, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleEol, window, cx| {
+                this.toggle_ignore(|i| i.eol = !i.eol, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleDiffsOnly, _, cx| this.toggle_diffs_only(cx)))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {

@@ -39,7 +39,9 @@ impl App<'_> {
     fn keys(&mut self, keys: &str) -> &mut Self {
         // Written with ctrl; the shortcuts use Command on macOS.
         let keys = if cfg!(target_os = "macos") {
-            keys.replace("ctrl-", "cmd-")
+            keys.replace("ctrl-home", "cmd-up")
+                .replace("ctrl-end", "cmd-down")
+                .replace("ctrl-", "cmd-")
         } else {
             keys.to_owned()
         };
@@ -461,4 +463,27 @@ fn sizes_are_short() {
         "0 B", "1023 B", "1.0 KB", "1.5 KB", "1.0 MB", "1.0 MB", "5.0 GB",
     ];
     assert_eq!(sizes.map(file_size), expected);
+}
+
+#[gpui::test]
+fn ignores_and_adapts_line_endings(cx: &mut TestAppContext) {
+    let left = b"a\r\n  b\r\nc\r\n";
+    let mut app = start(left, b"a\nb\nc\nnew\nd\n", cx);
+    assert_eq!(app.hunks(), 1);
+    app.keys("alt-e");
+    app.cx.run_until_parked();
+    // Unlike with spaces ignored, the indentation counts.
+    assert_eq!(app.hunks(), 2);
+    app.keys("alt-down alt-left alt-down alt-left");
+    assert_eq!(app.text(0), "a\r\nb\r\nc\r\nnew\r\nd\r\n");
+    assert_eq!(app.hunks(), 0);
+    app.keys("ctrl-z ctrl-z ctrl-home alt-down alt-right alt-down alt-right");
+    assert_eq!(app.text(1), "a\n  b\nc\n");
+
+    // When they count, they are copied like everything else.
+    app.keys("ctrl-z ctrl-z alt-e");
+    app.cx.run_until_parked();
+    app.keys("alt-down alt-right");
+    assert_eq!(app.text(1).as_bytes(), left);
+    assert_eq!(app.hunks(), 0);
 }

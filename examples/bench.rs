@@ -11,7 +11,7 @@ use std::{
 };
 
 use adiff::{
-    diff::{Alignment, compare},
+    diff::{Alignment, Ignore, compare},
     load::{Progress, open, save},
 };
 
@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     time("index both", t);
 
     let t = Instant::now();
-    let hunks = compare([&a, &b], [Some(ha), Some(hb)], false, &progress)?;
+    let hunks = compare([&a, &b], [Some(ha), Some(hb)], Ignore::default(), &progress)?;
     let mut map = Alignment::new(hunks, [&a, &b]);
     time("compare", t);
     println!(
@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
     for label in ["first edit", "second edit"] {
         let t = Instant::now();
         let r = a.edit((middle, 0), (middle, 0), b"x");
-        map.apply(0, r.change, [&a, &b], false);
+        map.apply(0, r.change, [&a, &b], Ignore::default());
         time(label, t);
     }
     let t = Instant::now();
