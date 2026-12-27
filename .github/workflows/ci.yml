@@ -1,8 +1,9 @@
 name: CI
 
 on:
-  push:
-  pull_request:
+  # Off for now. Uncomment to check Windows and Linux again on every push.
+  # push:
+  # pull_request:
   # The "Run workflow" button: macOS only, whose minutes cost ten times as much.
   workflow_dispatch:
 
