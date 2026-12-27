@@ -67,3 +67,7 @@ macOS에서는 Ctrl 대신 Cmd, Alt 대신 Option입니다.
 - Debian/Ubuntu: `sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1`
 
 테스트: `cargo test` — 화면 조작 테스트도 디스플레이 없이 실행됩니다.
+
+## 라이선스
+
+[MIT](LICENSE)
