@@ -18,7 +18,7 @@ use std::{
 };
 
 use adiff::{
-    diff::{Alignment, Hunk, Ignore, compare, refine},
+    diff::{Alignment, Hunk, Ignore, compare, examine, refine},
     doc::Document,
     folds::Folds,
     layout::LineLayout,
@@ -259,6 +259,14 @@ struct Job {
     _task: Task<()>,
 }
 
+/// What to do about unsaved changes.
+#[derive(Clone, Copy)]
+enum Answer {
+    Save(&'static [usize]),
+    Discard,
+    Cancel,
+}
+
 enum Drag {
     Select,
     /// Offset of the pointer from the top of the scrollbar thumb.
@@ -293,7 +301,11 @@ pub struct DiffView {
     map: Alignment,
     /// Changes whenever `map` does.
     map_version: u64,
+    /// Changes whenever the documents or their alignment do.
+    contents: u64,
     job: Option<Job>,
+    /// Compares what was too large for that during an edit.
+    settling: Option<Job>,
     message: Option<SharedString>,
 
     wrap: bool,
@@ -357,7 +369,9 @@ impl DiffView {
             map: Alignment::new(Vec::new(), [&sides[0].doc, &sides[1].doc]),
             sides,
             map_version: 0,
+            contents: 0,
             job: None,
+            settling: None,
             message: None,
             wrap: options.wrap,
             ignore: options.ignore,
@@ -404,10 +418,57 @@ impl DiffView {
 
     /// `pinned` is a row to show even if it is equal on both sides.
     fn contents_changed(&mut self, pinned: Option<usize>) {
+        self.contents += 1;
+        if let Some(job) = self.settling.take() {
+            job.progress.cancel.store(true, Relaxed);
+        }
         self.cache.lines.clear();
         self.cache.refined.clear();
         self.fold(pinned);
         self.clamp_scroll();
+    }
+
+    /// Finishes the comparison of large hunks in the background.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if !self.map.has_rough() {
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        let (shared, contents, ignore) = (progress.clone(), self.contents, self.ignore);
+        let task = cx.spawn(async move |this, cx| {
+            // While someone types, only the last state matters.
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let Ok((rough, docs)) = this.read_with(cx, |this, _| {
+                (this.map.rough(), this.docs().map(Document::clone))
+            }) else {
+                return;
+            };
+            let work = cx.background_spawn(async move {
+                let docs = [&docs[0], &docs[1]];
+                let found = rough
+                    .into_iter()
+                    .map(|(i, hunk)| anyhow::Ok((i, examine(docs, &hunk, ignore, &shared)?)));
+                found.collect::<anyhow::Result<Vec<_>>>()
+            });
+            let Ok(found) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.contents == contents {
+                    this.keep_place(|this| {
+                        this.map.settle(found);
+                        this.contents_changed(Some(this.caret_row()));
+                    });
+                    cx.notify();
+                }
+            });
+        });
+        self.settling = Some(Job {
+            progress,
+            _task: task,
+        });
     }
 
     fn fold(&mut self, pinned: Option<usize>) {
@@ -527,7 +588,7 @@ impl DiffView {
                         };
                     }
                 }
-                this.reset_view();
+                this.reset_view([0, 1].map(|s| opened[s].is_some()));
                 this.set_map(map);
                 this.update_title(window);
                 if complete {
@@ -636,13 +697,14 @@ impl DiffView {
     fn job_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
         self.job = None;
         self.message = Some(format!("{error:#}").into());
-        if self.sides.iter().any(|s| s.partial) {
+        let partial = [0, 1].map(|s| self.sides[s].partial);
+        if partial != [false, false] {
             for side in &mut self.sides {
                 if side.partial {
                     *side = Side::empty();
                 }
             }
-            self.reset_view();
+            self.reset_view(partial);
             let docs = self.docs();
             let lines = docs.map(|d| 0..d.line_count());
             let [a, b] = lines;
@@ -656,9 +718,10 @@ impl DiffView {
         cx.notify();
     }
 
-    fn reset_view(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
+    fn reset_view(&mut self, replaced: [bool; 2]) {
+        // What was done to a file that stays can still be undone.
+        self.undo.retain(|step| !replaced[step.side]);
+        self.redo.retain(|step| !replaced[step.side]);
         self.caret = TextPos::default();
         self.anchor = TextPos::default();
         self.goal_column = None;
@@ -757,8 +820,49 @@ impl DiffView {
         .detach();
     }
 
+    /// Whether both sides show the same file.
+    fn same_file(&self) -> bool {
+        match (&self.sides[0].path, &self.sides[1].path) {
+            (Some(a), Some(b)) => load::same_file(a, b),
+            _ => false,
+        }
+    }
+
+    fn save_both(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty = [0, 1].map(|s| self.sides[s].is_dirty());
+        if dirty != [true, true] || !self.same_file() {
+            for side in (0..2).filter(|s| dirty[*s]) {
+                self.save(side, window, cx)
+            }
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!(
+                "Both sides are changed versions of {}.",
+                self.sides[0].name()
+            ),
+            Some("Only one of them can be saved. The other one stays open, unsaved."),
+            &["Save Left", "Save Right", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(side @ 0..2) = answer.await {
+                let _ = this.update_in(cx, |this, window, cx| this.save(side, window, cx));
+            }
+        })
+        .detach();
+    }
+
     /// Resolves to whether the file was written.
     fn write(&mut self, side: usize, path: PathBuf, cx: &mut Context<Self>) -> Task<bool> {
+        let other = &self.sides[1 - side];
+        let busy = other.saving
+            && (other.path.as_ref()).is_some_and(|other| load::same_file(other, &path));
+        if busy || self.sides[side].saving {
+            self.still_saving(cx);
+            return Task::ready(false);
+        }
         let this = &mut self.sides[side];
         this.saving = true;
         let (doc, container, revision) = (this.doc.clone(), this.container, this.revision);
@@ -799,6 +903,9 @@ impl DiffView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        if (0..2).any(|s| sides[s] && self.sides[s].saving) {
+            return self.still_saving(cx);
+        }
         let dirty: Vec<usize> = (0..2)
             .filter(|s| sides[*s] && self.sides[*s].is_dirty())
             .collect();
@@ -811,46 +918,98 @@ impl DiffView {
         let simple = dirty
             .iter()
             .all(|s| self.sides[*s].path.is_some() && !self.sides[*s].changed_on_disk());
-        let answers: &[&str] = if simple {
-            &["Save", "Discard", "Cancel"]
+        use Answer::*;
+        let (answers, detail): (&[(&str, Answer)], _) = if !simple {
+            (&[("Discard", Discard), ("Cancel", Cancel)], None)
+        } else if dirty.len() == 2 && self.same_file() {
+            let choices = &[
+                ("Save Left", Save(&[0])),
+                ("Save Right", Save(&[1])),
+                ("Discard Both", Discard),
+                ("Cancel", Cancel),
+            ];
+            let detail = "Both sides are versions of the same file. \
+                Only one can be saved; the other one is lost.";
+            (choices, Some(detail))
         } else {
-            &["Discard", "Cancel"]
+            let save = [&[0][..], &[1], &[0, 1]][if dirty.len() == 2 { 2 } else { dirty[0] }];
+            let choices = match save {
+                [0] => &[
+                    ("Save", Save(&[0])),
+                    ("Discard", Discard),
+                    ("Cancel", Cancel),
+                ],
+                [1] => &[
+                    ("Save", Save(&[1])),
+                    ("Discard", Discard),
+                    ("Cancel", Cancel),
+                ],
+                _ => &[
+                    ("Save", Save(&[0, 1])),
+                    ("Discard", Discard),
+                    ("Cancel", Cancel),
+                ],
+            };
+            (choices, None)
         };
+        // What may be lost is what the user was asked about, nothing newer.
+        let asked = [0, 1].map(|s| self.sides[s].revision);
+        let labels: Vec<&str> = answers.iter().map(|a| a.0).collect();
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Unsaved changes in {}", names.join(" and ")),
-            None,
-            answers,
+            detail,
+            &labels,
             cx,
         );
-        let offset = if simple { 0 } else { 1 };
         cx.spawn_in(window, async move |this, cx| {
-            match answer.await.map(|a| a + offset) {
-                Ok(0) => {
-                    for side in dirty {
-                        let Ok(Some(task)) = this.update(cx, |this, cx| {
-                            let path = this.sides[side].path.clone()?;
-                            Some(this.write(side, path, cx))
-                        }) else {
-                            return;
-                        };
-                        if !task.await {
-                            return;
-                        }
+            let answer = answer.await.map_or(Cancel, |i| answers[i].1);
+            let save: &[usize] = match answer {
+                Save(sides) => sides,
+                Discard => &[],
+                Cancel => return,
+            };
+            for side in save.iter().copied() {
+                let Ok(Some(task)) = this.update(cx, |this, cx| {
+                    // Saving the other side may have taken long.
+                    if this.sides[side].changed_on_disk() {
+                        this.look_for_changes_on_disk(cx);
+                        return None;
                     }
+                    let path = this.sides[side].path.clone()?;
+                    Some(this.write(side, path, cx))
+                }) else {
+                    return;
+                };
+                if !task.await {
+                    return;
                 }
-                Ok(1) => {}
-                _ => return,
             }
-            let _ = this.update_in(cx, then);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let changed = (0..2).find(|s| {
+                    let side = &this.sides[*s];
+                    let given_up = !save.contains(s) && side.revision == asked[*s];
+                    sides[*s] && side.is_dirty() && !given_up
+                });
+                if let Some(side) = changed {
+                    let name = this.sides[side].name();
+                    this.message = Some(format!("{name} was edited in the meantime").into());
+                    return cx.notify();
+                }
+                then(this, window, cx)
+            });
         })
         .detach();
     }
 
+    fn still_saving(&mut self, cx: &mut Context<Self>) {
+        self.message = Some("Still saving…".into());
+        cx.notify();
+    }
+
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.sides.iter().any(|s| s.saving) {
-            self.message = Some("Still saving…".into());
-            cx.notify();
+            self.still_saving(cx);
             return false;
         }
         if !self.sides.iter().any(|s| s.is_dirty()) {
@@ -921,7 +1080,9 @@ impl DiffView {
             return;
         }
         let to = 1 - from;
-        let hunk = self.map.hunks()[hunk];
+        let index = hunk;
+        let hunk = self.map.hunks()[index];
+        let mut exact = true;
         let (source, target) = (&self.sides[from].doc, &self.sides[to].doc);
         let mut pieces = source.pieces(hunk.lines(from));
         if source.codec != target.codec {
@@ -936,6 +1097,8 @@ impl DiffView {
                 return self.reject_encoding(to, cx);
             };
             pieces = converted;
+            // Broken characters may not have survived that.
+            exact = false;
         }
         // Line endings that do not count as different must not get mixed up.
         // Otherwise they are what is being copied.
@@ -965,7 +1128,8 @@ impl DiffView {
         self.active = to;
         self.caret = caret;
         self.anchor = caret;
-        self.replace_lines(to, at, pieces, caret, false, cx);
+        let copied = exact.then_some(index);
+        self.replace_lines(to, at, pieces, caret, false, copied, cx);
     }
 
     fn reject_encoding(&mut self, side: usize, cx: &mut Context<Self>) {
@@ -1019,6 +1183,7 @@ impl DiffView {
         }
         let map = std::mem::take(&mut self.map);
         self.set_map(map.swapped());
+        self.settle(cx);
         cx.notify();
     }
 
@@ -1116,6 +1281,20 @@ impl DiffView {
             })
     }
 
+    /// In what way files without a difference are identical.
+    fn identical(&self) -> String {
+        let mut text = String::from("Identical");
+        if self.encoding_name(0) != self.encoding_name(1) {
+            text += " text in different encodings";
+        }
+        if self.ignore.spaces {
+            text += ", ignoring spaces and line endings";
+        } else if self.ignore.eol {
+            text += ", ignoring line endings";
+        }
+        text
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let total = self.map.hunks().len();
@@ -1124,7 +1303,7 @@ impl DiffView {
         } else if !self.comparing() {
             "Drop files here, or click a path below".into()
         } else if total == 0 {
-            "Identical".into()
+            self.identical()
         } else {
             let unit = if total == 1 {
                 "difference"
@@ -1462,13 +1641,7 @@ impl Render for DiffView {
                     this.save(this.active, window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &SaveBoth, window, cx| {
-                for side in 0..2 {
-                    if this.sides[side].is_dirty() {
-                        this.save(side, window, cx)
-                    }
-                }
-            }))
+            .on_action(cx.listener(|this, _: &SaveBoth, window, cx| this.save_both(window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
             .on_action(cx.listener(|this, _: &Swap, _, cx| this.swap(cx)))
             .on_action(cx.listener(|this, _: &NextDiff, _, cx| this.next_diff(cx)))

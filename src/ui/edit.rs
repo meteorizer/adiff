@@ -449,10 +449,15 @@ impl DiffView {
             let to = self.target(motion);
             range = to.min(self.caret)..to.max(self.caret);
             // Between the two halves of a long line there is no line break to
-            // delete, so take the character before it.
+            // delete, so take the character next to it.
             if range.start.line < range.end.line && self.is_soft_end(range.start) {
-                let layout = self.line_layout(self.active, range.start.line);
-                range.start.byte = layout.previous(range.start.byte);
+                if to > self.caret {
+                    let layout = self.line_layout(self.active, range.end.line);
+                    range.end.byte = layout.next(range.end.byte);
+                } else {
+                    let layout = self.line_layout(self.active, range.start.line);
+                    range.start.byte = layout.previous(range.start.byte);
+                }
             }
         }
         if !range.is_empty() {
@@ -514,11 +519,13 @@ impl DiffView {
             }
         }
         let lines = range.start.line..range.end.line + 1;
-        self.replace_lines(side, lines, vec![bytes.into()], caret, typed, cx);
+        self.replace_lines(side, lines, vec![bytes.into()], caret, typed, None, cx);
         true
     }
 
-    /// The one way documents are changed by the user.
+    /// The one way documents are changed by the user. `copied` is the hunk whose
+    /// lines are replaced by exact copies of the other side's, if so.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn replace_lines(
         &mut self,
         side: usize,
@@ -526,16 +533,15 @@ impl DiffView {
         pieces: Vec<Piece>,
         caret: TextPos,
         typed: bool,
+        copied: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         let before = self.caret;
         let done = self.sides[side].doc.replace_lines(lines, pieces);
-        self.map.apply(
-            side,
-            done.change,
-            [&self.sides[0].doc, &self.sides[1].doc],
-            self.ignore,
-        );
+        let docs = [&self.sides[0].doc, &self.sides[1].doc];
+        if !copied.is_some_and(|hunk| self.map.resolve(hunk, side, done.change, docs)) {
+            self.map.apply(side, done.change, docs, self.ignore);
+        }
         self.revisions += 1;
         let this = &mut self.sides[side];
         let previous = std::mem::replace(&mut this.revision, self.revisions);
@@ -584,6 +590,7 @@ impl DiffView {
         self.goal_column = None;
         self.marked = None;
         self.contents_changed(Some(self.caret_row()));
+        self.settle(cx);
         self.reveal_caret();
         cx.notify();
     }

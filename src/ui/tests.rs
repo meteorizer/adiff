@@ -487,3 +487,276 @@ fn ignores_and_adapts_line_endings(cx: &mut TestAppContext) {
     assert_eq!(app.text(1).as_bytes(), left);
     assert_eq!(app.hunks(), 0);
 }
+
+impl App<'_> {
+    fn open(&mut self, name: &str, side: usize) {
+        let path = self.dir.path().join(name);
+        let view = self.view.clone();
+        self.cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_paths(vec![path], side, window, cx))
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn answer(&mut self, answer: &str) {
+        self.cx.simulate_prompt_answer(answer);
+        self.cx.run_until_parked();
+    }
+
+    /// Puts the caret somewhere without a click.
+    fn place(&mut self, side: usize, line: usize, byte: usize) {
+        self.view.update(self.cx, |v, _| {
+            v.active = side;
+            v.caret = TextPos { line, byte };
+            v.anchor = v.caret;
+        });
+    }
+
+    /// Asks to give up both sides, as closing the window does, and returns
+    /// whether that went ahead.
+    fn give_up(&mut self, answer: impl FnOnce(&mut Self)) -> bool {
+        let done = Rc::new(std::cell::Cell::new(false));
+        let (view, flag) = (self.view.clone(), done.clone());
+        self.cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.guard_unsaved([true, true], window, cx, move |_, _, _| flag.set(true))
+            })
+        });
+        answer(self);
+        self.cx.run_until_parked();
+        done.get()
+    }
+
+    /// Runs until a side is being saved, but no further.
+    fn wait_for_saving(&mut self, side: usize) {
+        while !self.view.read_with(self.cx, |v, _| v.sides[side].saving) {
+            assert!(self.cx.executor().tick());
+        }
+    }
+
+    fn message(&self) -> String {
+        self.view
+            .read_with(self.cx, |v, _| v.message.clone().unwrap_or_default().into())
+    }
+}
+
+/// The same file on both sides, changed differently.
+fn start_twice<'a>(cx: &'a mut TestAppContext) -> App<'a> {
+    let mut app = start(b"base\n", b"other\n", cx);
+    // Another way to write the same path.
+    fs::create_dir(app.dir.path().join("sub")).unwrap();
+    app.open("sub/../left.txt", 1);
+    app.place(0, 0, 0);
+    app.cx.simulate_input("L");
+    app.place(1, 0, 0);
+    app.cx.simulate_input("R");
+    assert_eq!([app.text(0), app.text(1)], ["Lbase\n", "Rbase\n"]);
+    app
+}
+
+#[gpui::test]
+fn saving_one_file_twice_asks_which(cx: &mut TestAppContext) {
+    let mut app = start_twice(cx);
+    app.keys("ctrl-shift-s");
+    app.cx.run_until_parked();
+    assert_eq!(app.on_disk("left.txt"), b"base\n");
+    app.answer("Cancel");
+    assert_eq!(app.on_disk("left.txt"), b"base\n");
+    assert_eq!(app.dirty(), [true, true]);
+
+    app.keys("ctrl-shift-s");
+    app.answer("Save Left");
+    assert_eq!(app.on_disk("left.txt"), b"Lbase\n");
+    assert_eq!(app.dirty(), [false, true]);
+    assert_eq!(app.text(1), "Rbase\n");
+    // The other version does not replace this one without a question.
+    app.place(1, 0, 0);
+    app.keys("ctrl-s");
+    assert!(app.cx.has_pending_prompt());
+    app.answer("Cancel");
+    assert_eq!(app.on_disk("left.txt"), b"Lbase\n");
+}
+
+#[gpui::test]
+fn closing_with_one_file_twice_asks_which(cx: &mut TestAppContext) {
+    let mut app = start_twice(cx);
+    assert!(!app.give_up(|app| app.answer("Cancel")));
+    assert_eq!(app.dirty(), [true, true]);
+    assert_eq!(app.on_disk("left.txt"), b"base\n");
+    assert!(app.give_up(|app| app.answer("Save Right")));
+    assert_eq!(app.on_disk("left.txt"), b"Rbase\n");
+}
+
+#[gpui::test]
+fn one_file_is_never_saved_twice_at_once(cx: &mut TestAppContext) {
+    let mut app = start_twice(cx);
+    app.place(0, 0, 0);
+    app.view.update_in(app.cx, |v, window, cx| {
+        v.save(0, window, cx);
+        v.save(1, window, cx);
+    });
+    app.cx.run_until_parked();
+    assert_eq!(app.on_disk("left.txt"), b"Lbase\n");
+    assert_eq!(app.dirty(), [false, true]);
+}
+
+#[gpui::test]
+fn a_failed_save_stays_unsaved(cx: &mut TestAppContext) {
+    let mut app = start(b"a\n", b"b\n", cx);
+    let right = app.dir.path().join("right.txt");
+    let writable = fs::metadata(&right).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&right, readonly).unwrap();
+    app.place(0, 0, 0);
+    app.cx.simulate_input("1");
+    app.place(1, 0, 0);
+    app.cx.simulate_input("2");
+    app.keys("ctrl-shift-s");
+    app.cx.run_until_parked();
+    assert_eq!(app.dirty(), [false, true]);
+    assert!(app.message().contains("read-only"));
+    assert!(!app.give_up(|app| app.answer("Save")));
+    // No temporary file is left over.
+    assert_eq!(fs::read_dir(app.dir.path()).unwrap().count(), 2);
+    fs::set_permissions(&right, writable).unwrap();
+}
+
+#[gpui::test]
+fn edits_during_a_save_are_not_lost(cx: &mut TestAppContext) {
+    let mut app = start(b"a\n", b"b\n", cx);
+    app.cx.simulate_input("1");
+    let type_while_saving = |app: &mut App, text: &str| {
+        app.cx.simulate_prompt_answer("Save");
+        app.wait_for_saving(0);
+        let view = app.view.clone();
+        app.cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.sides[0].saving);
+                v.replace_text_in_range(None, text, window, cx)
+            })
+        });
+    };
+    assert!(!app.give_up(|app| type_while_saving(app, "2")));
+    assert_eq!(app.on_disk("left.txt"), b"1a\n");
+    assert_eq!((app.text(0), app.dirty()), ("12a\n".into(), [true, false]));
+    assert!(app.message().contains("edited in the meantime"));
+
+    // The same with the file being replaced, and with another side to save.
+    app.place(1, 0, 0);
+    app.cx.simulate_input("x");
+    app.place(0, 0, 2);
+    assert!(!app.give_up(|app| type_while_saving(app, "3")));
+    assert_eq!(app.on_disk("right.txt"), b"xb\n");
+    assert_eq!(app.text(0), "123a\n");
+    let path = app.dir.path().join("right.txt");
+    let view = app.view.clone();
+    app.cx
+        .update(|window, cx| view.update(cx, |v, cx| v.open_paths(vec![path], 0, window, cx)));
+    type_while_saving(&mut app, "4");
+    app.cx.run_until_parked();
+    assert_eq!((app.text(0), app.dirty()[0]), ("1234a\n".into(), true));
+
+    // Without further edits it goes ahead, and so does giving them up.
+    assert!(app.give_up(|app| app.answer("Save")));
+    app.cx.simulate_input("5");
+    assert!(app.give_up(|app| app.answer("Discard")));
+    assert_eq!(app.on_disk("left.txt"), b"1234a\n");
+}
+
+#[gpui::test]
+fn a_file_that_stays_can_still_be_undone(cx: &mut TestAppContext) {
+    let mut app = start(b"a\n", b"b\n", cx);
+    fs::write(app.dir.path().join("c.txt"), "c\n").unwrap();
+    for (side, text) in [(0, "1"), (1, "2"), (0, "3")] {
+        app.place(side, 0, 0);
+        app.cx.simulate_input(text);
+    }
+    app.view.update(app.cx, |v, cx| v.swap(cx));
+    assert_eq!([app.text(0), app.text(1)], ["2b\n", "31a\n"]);
+    app.open("c.txt", 0);
+    app.answer("Discard");
+    assert_eq!([app.text(0), app.text(1)], ["c\n", "31a\n"]);
+    app.keys("ctrl-z ctrl-z ctrl-z");
+    assert_eq!([app.text(0), app.text(1)], ["c\n", "a\n"]);
+    assert_eq!(app.dirty(), [false, false]);
+    app.keys("ctrl-y ctrl-y ctrl-y");
+    assert_eq!([app.text(0), app.text(1)], ["c\n", "31a\n"]);
+}
+
+#[gpui::test]
+fn deletes_across_the_parts_of_a_long_line(cx: &mut TestAppContext) {
+    let numbers: String = (0..9000).map(|i| format!("{i},")).collect();
+    let hangul: String = ('가'..='힣').collect();
+    let mut app = start(numbers.as_bytes(), hangul.as_bytes(), cx);
+    for (side, text) in [numbers, hangul].into_iter().enumerate() {
+        let cut = app
+            .view
+            .read_with(app.cx, |v, _| v.sides[side].doc.line(0).len());
+        assert!(cut < text.len());
+        let (head, tail) = text.split_at(cut);
+        let shorter = |s: &str, first: bool| {
+            let mut chars = s.chars();
+            _ = if first {
+                chars.next()
+            } else {
+                chars.next_back()
+            };
+            chars.as_str().to_owned()
+        };
+        app.place(side, 0, cut);
+        app.keys("delete");
+        assert!(app.text(side) == format!("{head}{}", shorter(tail, true)));
+        app.keys("ctrl-z");
+        assert!(app.text(side) == text);
+        app.place(side, 1, 0);
+        app.keys("backspace");
+        assert!(app.text(side) == format!("{}{tail}", shorter(head, false)));
+        app.keys("ctrl-z");
+        assert!(app.text(side) == text);
+    }
+}
+
+#[gpui::test]
+fn large_merges_leave_no_difference(cx: &mut TestAppContext) {
+    let [a, b] = ["a\n", "b\n"].map(|l| format!("{}x\n{l}", l.repeat(20_001)));
+    let mut app = start(a.as_bytes(), b.as_bytes(), cx);
+    let settle = |app: &mut App| {
+        app.cx.executor().advance_clock(Duration::from_millis(200));
+        app.cx.run_until_parked();
+    };
+    for keys in ["alt-right", "alt-left"] {
+        app.keys("ctrl-home alt-w alt-w");
+        app.cx.run_until_parked();
+        assert_eq!(app.hunks(), 2);
+        app.place(0, 5, 0);
+        app.keys(keys);
+        // At once, without a second comparison.
+        assert_eq!(app.hunks(), 1);
+        app.keys("ctrl-z");
+        settle(&mut app);
+        assert_eq!(app.hunks(), 2);
+        app.keys("ctrl-y");
+        settle(&mut app);
+        assert_eq!(app.hunks(), 1);
+        app.keys("ctrl-z");
+        settle(&mut app);
+    }
+}
+
+#[gpui::test]
+fn says_what_identical_means(cx: &mut TestAppContext) {
+    let cp949 = Codec::EucKr.encode("한글\r\n").unwrap();
+    let mut app = start(&cp949, "한글\n".as_bytes(), cx);
+    let text = |app: &App| app.view.read_with(app.cx, |v, _| v.identical());
+    app.keys("alt-e");
+    app.cx.run_until_parked();
+    assert_eq!(app.hunks(), 0);
+    let expected = "Identical text in different encodings, ignoring line endings";
+    assert_eq!(text(&app), expected);
+    app.open("right.txt", 0);
+    assert_eq!(text(&app), "Identical, ignoring line endings");
+    app.keys("alt-e");
+    app.cx.run_until_parked();
+    assert_eq!(text(&app), "Identical");
+}

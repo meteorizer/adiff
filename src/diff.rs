@@ -510,6 +510,9 @@ pub struct Alignment {
     hunks: Vec<Hunk>,
     /// Which lines of each hunk share a row.
     joints: Vec<Joints>,
+    /// Hunks that were too large to compare again after an edit. They may
+    /// contain equal lines until `settle` is called.
+    rough: Vec<bool>,
     /// Row at which each hunk starts.
     rows: Vec<usize>,
     lines: [usize; 2],
@@ -521,6 +524,7 @@ impl Alignment {
         let mut map = Alignment {
             rows: Vec::with_capacity(hunks.len()),
             joints: hunks.par_iter().map(|h| pair::joints(docs, h)).collect(),
+            rough: vec![false; hunks.len()],
             hunks,
             ..Default::default()
         };
@@ -731,6 +735,7 @@ impl Alignment {
             _ => new.par_iter().map(|h| pair::joints(docs, h)).collect(),
         };
         self.joints.splice(touched.clone(), joints);
+        self.rough.splice(touched.clone(), vec![coarse; new.len()]);
         self.hunks.splice(touched, new);
         for hunk in &mut self.hunks[rest..] {
             hunk.start[side] = (hunk.start[side] as i64 + delta) as u32;
@@ -742,6 +747,59 @@ impl Alignment {
                 .all(|w| w[0].end[other] <= w[1].start[other])
         );
         self.measure(docs);
+        self.fill_rows(first);
+    }
+
+    /// Updates the alignment after the lines of a hunk were replaced by exact
+    /// copies of the other side's. Returns false, having done nothing, if the
+    /// change was not that.
+    pub fn resolve(
+        &mut self,
+        hunk: usize,
+        side: usize,
+        change: Change,
+        docs: [&Document; 2],
+    ) -> bool {
+        let (own, copied) = (
+            self.hunks[hunk].lines(side),
+            self.hunks[hunk].lines(1 - side).len(),
+        );
+        if (change.start, change.old, change.new) != (own.start, own.len(), copied) {
+            return false;
+        }
+        self.hunks.remove(hunk);
+        self.joints.remove(hunk);
+        self.rough.remove(hunk);
+        let delta = change.new as i64 - change.old as i64;
+        for hunk in &mut self.hunks[hunk..] {
+            hunk.start[side] = (hunk.start[side] as i64 + delta) as u32;
+            hunk.end[side] = (hunk.end[side] as i64 + delta) as u32;
+        }
+        self.measure(docs);
+        self.fill_rows(hunk);
+        true
+    }
+
+    pub fn has_rough(&self) -> bool {
+        self.rough.contains(&true)
+    }
+
+    /// Hunks that `examine` has to look at.
+    pub fn rough(&self) -> Vec<(usize, Hunk)> {
+        let rough = self.rough.iter().enumerate().filter(|(_, r)| **r);
+        rough.map(|(i, _)| (i, self.hunks[i])).collect()
+    }
+
+    /// Puts what `examine` found in place of the rough hunks, given in order.
+    pub fn settle(&mut self, found: Vec<(usize, Examined)>) {
+        let Some(first) = found.first().map(|f| f.0) else {
+            return;
+        };
+        for (i, new) in found.into_iter().rev() {
+            self.rough.splice(i..i + 1, vec![false; new.hunks.len()]);
+            self.joints.splice(i..i + 1, new.joints);
+            self.hunks.splice(i..i + 1, new.hunks);
+        }
         self.fill_rows(first);
     }
 
@@ -781,6 +839,24 @@ impl Alignment {
         }
         (first..last, lines)
     }
+}
+
+/// What is really different within a rough hunk.
+pub struct Examined {
+    hunks: Vec<Hunk>,
+    joints: Vec<Joints>,
+}
+
+/// Compares the lines of a rough hunk. May take long, unlike an edit.
+pub fn examine(
+    docs: [&Document; 2],
+    hunk: &Hunk,
+    ignore: Ignore,
+    progress: &Progress,
+) -> Result<Examined> {
+    let hunks = diff_lines(docs, [hunk.lines(0), hunk.lines(1)], ignore, progress)?;
+    let joints = hunks.par_iter().map(|h| pair::joints(docs, h)).collect();
+    Ok(Examined { hunks, joints })
 }
 
 /// Byte ranges that differ between two versions of a line, or `None` if they
@@ -1023,6 +1099,60 @@ mod tests {
         // Neighbours are marked as one.
         let [a, _] = marked("the old small house stands", "the new big house stands");
         assert_eq!(a, ["old small"]);
+    }
+
+    #[test]
+    fn large_merges_match_a_full_comparison() {
+        let p = Progress::default();
+        let ignore = Ignore::default();
+        // Another difference on each side of the large one must survive.
+        let text = |c: &str, n: usize| format!("{c}1\nx\n{}y\n{c}2\n", format!("{c}\n").repeat(n));
+        for (n, m) in [(100, 100), (20_001, 20_001), (30_000, 45_000)] {
+            for to in 0..2 {
+                let mut docs = [text("a", n), text("b", m)]
+                    .map(|t| Document::from_bytes(t.as_bytes(), Codec::Utf8));
+                let full = |docs: &[Document; 2]| {
+                    compare([&docs[0], &docs[1]], [None, None], ignore, &p).unwrap()
+                };
+                let before = full(&docs);
+                assert_eq!(before.len(), 3);
+                let start = Alignment::new(before.clone(), [&docs[0], &docs[1]]);
+                let h = before[1];
+                let pieces = docs[1 - to].pieces(h.lines(1 - to));
+                let done = docs[to].replace_lines(h.lines(to), pieces);
+                let after = full(&docs);
+                assert_eq!(after.len(), 2);
+
+                // Known to be a copy.
+                let mut map = start.clone();
+                assert!(map.resolve(1, to, done.change, [&docs[0], &docs[1]]));
+                assert_eq!(map.hunks(), after);
+                check(&map, &docs[0], &docs[1]);
+
+                // Not known, as after a redo.
+                let settle = |map: &mut Alignment, docs: &[Document; 2]| {
+                    let docs = [&docs[0], &docs[1]];
+                    let found = map.rough().into_iter();
+                    let found = found.map(|(i, h)| (i, examine(docs, &h, ignore, &p).unwrap()));
+                    map.settle(found.collect());
+                };
+                let mut map = start.clone();
+                map.apply(to, done.change, [&docs[0], &docs[1]], ignore);
+                assert_eq!(map.rough().is_empty(), n == 100);
+                settle(&mut map, &docs);
+                assert_eq!(map.hunks(), after);
+                check(&map, &docs[0], &docs[1]);
+
+                // And back again.
+                let Change { start, old: _, new } = done.change;
+                let undone = docs[to].replace_lines(start..start + new, done.removed);
+                map.apply(to, undone.change, [&docs[0], &docs[1]], ignore);
+                settle(&mut map, &docs);
+                assert_eq!(map.hunks(), before);
+                assert!(map.rough().is_empty());
+                check(&map, &docs[0], &docs[1]);
+            }
+        }
     }
 
     #[test]

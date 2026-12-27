@@ -212,6 +212,23 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Changes the rows without moving what the user looks at.
+    pub(super) fn keep_place(&mut self, change: impl FnOnce(&mut Self)) {
+        let page = self.geometry.visible_lines();
+        let caret = self.view_of(self.caret_row());
+        let seen = (self.distance(caret)).filter(|y| *y >= 0. && *y < page);
+        let (side, line, y) = match seen {
+            Some(y) => (self.active, self.caret.line, y),
+            None => {
+                let row = self.map_row(self.top);
+                let side = self.map.row(row).lines[0].is_none() as usize;
+                (side, self.map.line_from(side, row), -self.top_offset)
+            }
+        };
+        change(self);
+        self.place(self.view_of(self.map.row_of(side, line)), 0, y);
+    }
+
     /// Text lines a row takes up.
     fn row_height(&mut self, row: usize) -> usize {
         if self.cache.wrap.is_none() {

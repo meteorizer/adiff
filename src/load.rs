@@ -384,6 +384,31 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Whether two paths lead to the same file, however they are written.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Creates a file next to `path` that nobody else has: neither another save
+/// of the same file nor one that was cut short earlier.
+fn create_temp(path: &Path, name: &str) -> Result<(PathBuf, File)> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let count = COUNT.fetch_add(1, Relaxed);
+        let temp = path.with_file_name(format!(".{name}.{}.{count}.adiff-tmp", std::process::id()));
+        match File::create_new(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not save {}", path.display()));
+            }
+        }
+    }
+}
+
 /// Writes the document next to `path` and then swaps it in, so a crash or a
 /// full disk never leaves a half-written file. Memory maps of the old file stay
 /// valid: they refer to the old data, which lives until they are dropped.
@@ -391,13 +416,9 @@ pub fn save(doc: &Document, container: Container, path: &Path) -> Result<Stamp> 
     // Replace what a symlink points at, not the link itself.
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let name = path.file_name().context("not a file path")?;
-    let temp: PathBuf = path.with_file_name(format!(
-        ".{}.{}.adiff-tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let (temp, file) = create_temp(path, &name.to_string_lossy())?;
     let write = || -> Result<()> {
-        let mut out = io::BufWriter::with_capacity(1 << 20, File::create(&temp)?);
+        let mut out = io::BufWriter::with_capacity(1 << 20, file);
         match container {
             Container::Plain => doc.write_to(&mut out)?,
             Container::Utf8Bom => {
@@ -497,6 +518,27 @@ mod tests {
             doc.replace_lines(500_000..500_001, undo.removed);
         }
         assert!(bytes(&doc) == original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saves_at_the_same_time_do_not_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, "old").unwrap();
+        assert!(same_file(&path, &dir.path().join(".").join("file.txt")));
+        assert!(!same_file(&path, &dir.path().join("other.txt")));
+        let texts = ["a\n".repeat(1_000_000), "b\n".repeat(1_200_000)];
+        let results: Vec<_> = texts
+            .par_iter()
+            .map(|t| {
+                let doc = Document::from_bytes(t.as_bytes(), Codec::Utf8);
+                save(&doc, Container::Plain, &path).is_ok()
+            })
+            .collect();
+        assert!(results.contains(&true));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(texts.contains(&saved));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
