@@ -142,17 +142,8 @@ impl DiffView {
 
     /// Line of the active side at a row, or the next one if the row is padding.
     fn line_near(&self, row: usize) -> usize {
-        let at = self
-            .map
-            .row(row.min(self.map.row_count().saturating_sub(1)));
-        match (at.lines[self.active], at.hunk) {
-            (Some(line), _) => line.min(self.last_line()),
-            (None, Some(h)) => self.map.hunks()[h]
-                .lines(self.active)
-                .end
-                .min(self.last_line()),
-            (None, None) => self.last_line(),
-        }
+        let row = row.min(self.map.row_count().saturating_sub(1));
+        self.map.line_from(self.active, row).min(self.last_line())
     }
 
     pub(super) fn caret_column(&mut self) -> usize {

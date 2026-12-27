@@ -19,6 +19,7 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 use crate::{
     doc::{Change, Document},
     load::Progress,
+    pair::{self, Joint, Joints},
     text::{self, Codec},
 };
 
@@ -440,7 +441,7 @@ impl Hasher for Identity {
     }
 }
 
-fn diff_lines(
+pub(crate) fn diff_lines(
     docs: [&Document; 2],
     lines: [Range<usize>; 2],
     ignore: Ignore,
@@ -507,6 +508,8 @@ pub struct Row {
 #[derive(Default, Clone)]
 pub struct Alignment {
     hunks: Vec<Hunk>,
+    /// Which lines of each hunk share a row.
+    joints: Vec<Joints>,
     /// Row at which each hunk starts.
     rows: Vec<usize>,
     lines: [usize; 2],
@@ -517,6 +520,7 @@ impl Alignment {
     pub fn new(hunks: Vec<Hunk>, docs: [&Document; 2]) -> Alignment {
         let mut map = Alignment {
             rows: Vec::with_capacity(hunks.len()),
+            joints: hunks.par_iter().map(|h| pair::joints(docs, h)).collect(),
             hunks,
             ..Default::default()
         };
@@ -538,11 +542,31 @@ impl Alignment {
                 None => start[0] as usize,
                 Some(p) => {
                     let prev = &self.hunks[p];
-                    self.rows[p] + prev.height() + (start[0] - prev.end[0]) as usize
+                    self.rows[p] + self.height(p) + (start[0] - prev.end[0]) as usize
                 }
             };
             self.rows.push(row);
         }
+    }
+
+    fn height(&self, hunk: usize) -> usize {
+        let h = &self.hunks[hunk];
+        let last = self.joints[hunk].last().copied().unwrap_or_default();
+        let rest = |s: usize| h.lines(s).len() - last.lines[s] as usize;
+        last.row as usize + rest(0).max(rest(1))
+    }
+
+    /// The part of a hunk's rows in which both sides run in parallel: where it
+    /// starts and the lines at which the next one does, relative to the hunk.
+    fn stretch(&self, hunk: usize, starts_before: impl Fn(&Joint) -> bool) -> (Joint, [usize; 2]) {
+        let joints = &self.joints[hunk];
+        let next = joints.partition_point(starts_before);
+        let start = next.checked_sub(1).map_or(Joint::default(), |i| joints[i]);
+        let end = match joints.get(next) {
+            Some(joint) => joint.lines.map(|l| l as usize),
+            None => [0, 1].map(|s| self.hunks[hunk].lines(s).len()),
+        };
+        (start, end)
     }
 
     /// The alignment with left and right exchanged.
@@ -550,6 +574,9 @@ impl Alignment {
         for hunk in &mut self.hunks {
             hunk.start.swap(0, 1);
             hunk.end.swap(0, 1);
+        }
+        for joint in self.joints.iter_mut().flatten() {
+            joint.lines.swap(0, 1);
         }
         self.lines.swap(0, 1);
         self.blank.swap(0, 1);
@@ -561,7 +588,7 @@ impl Alignment {
     }
 
     pub fn hunk_rows(&self, hunk: usize) -> Range<usize> {
-        self.rows[hunk]..self.rows[hunk] + self.hunks[hunk].height()
+        self.rows[hunk]..self.rows[hunk] + self.height(hunk)
     }
 
     /// Rows that hold real lines.
@@ -569,7 +596,8 @@ impl Alignment {
         match self.hunks.last() {
             None => self.lines[0],
             Some(h) => {
-                self.rows[self.rows.len() - 1] + h.height() + self.lines[0] - h.end[0] as usize
+                let last = self.rows.len() - 1;
+                self.rows[last] + self.height(last) + self.lines[0] - h.end[0] as usize
             }
         }
     }
@@ -599,17 +627,19 @@ impl Alignment {
         };
         let hunk = &self.hunks[i];
         let offset = row - self.rows[i];
-        if offset < hunk.height() {
+        let height = self.height(i);
+        if offset < height {
+            let (start, end) = self.stretch(i, |j| j.row as usize <= offset);
             let line = |s: usize| {
-                let lines = hunk.lines(s);
-                (offset < lines.len()).then_some(lines.start + offset)
+                let line = start.lines[s] as usize + offset - start.row as usize;
+                (line < end[s]).then_some(hunk.start[s] as usize + line)
             };
             Row {
                 lines: [line(0), line(1)],
                 hunk: Some(i),
             }
         } else {
-            let after = offset - hunk.height();
+            let after = offset - height;
             Row {
                 lines: [0, 1].map(|s| Some(hunk.end[s] as usize + after)),
                 hunk: None,
@@ -629,9 +659,25 @@ impl Alignment {
         };
         let hunk = &self.hunks[i];
         if line < hunk.end[side] as usize {
-            self.rows[i] + line - hunk.start[side] as usize
+            let line = line - hunk.start[side] as usize;
+            let (start, _) = self.stretch(i, |j| j.lines[side] as usize <= line);
+            self.rows[i] + start.row as usize + line - start.lines[side] as usize
         } else {
-            self.rows[i] + hunk.height() + line - hunk.end[side] as usize
+            self.rows[i] + self.height(i) + line - hunk.end[side] as usize
+        }
+    }
+
+    /// The line at a row, or the next one if there is only padding.
+    pub fn line_from(&self, side: usize, row: usize) -> usize {
+        let at = self.row(row);
+        match (at.lines[side], at.hunk) {
+            (Some(line), _) => line,
+            (None, Some(i)) => {
+                let offset = row - self.rows[i];
+                let (_, end) = self.stretch(i, |j| j.row as usize <= offset);
+                self.hunks[i].start[side] as usize + end[side]
+            }
+            (None, None) => self.lines[side],
         }
     }
 
@@ -656,6 +702,15 @@ impl Alignment {
         }
         let coarse = size(&region) + change.new > LOCAL_LIMIT;
         let (touched, mut lines) = region;
+        // Too many lines to pair again, but the old pairs are still good.
+        let kept = (coarse && touched.len() == 1)
+            .then(|| (&self.hunks[touched.start], &self.joints[touched.start]))
+            .filter(|(h, _)| [h.lines(0), h.lines(1)] == lines)
+            .map(|(h, joints)| {
+                let start = change.start - h.start[side] as usize;
+                let opposite = h.lines(other).len();
+                pair::shift(joints, side, Change { start, ..change }, opposite)
+            });
         lines[side].end = lines[side].end.wrapping_add_signed(delta as isize);
 
         let new = if coarse {
@@ -670,6 +725,12 @@ impl Alignment {
         };
         let first = touched.start;
         let rest = first + new.len();
+        let joints: Vec<Joints> = match kept {
+            Some(kept) if !new.is_empty() => vec![kept],
+            _ if coarse => vec![Joints::default(); new.len()],
+            _ => new.par_iter().map(|h| pair::joints(docs, h)).collect(),
+        };
+        self.joints.splice(touched.clone(), joints);
         self.hunks.splice(touched, new);
         for hunk in &mut self.hunks[rest..] {
             hunk.start[side] = (hunk.start[side] as i64 + delta) as u32;
@@ -725,56 +786,50 @@ impl Alignment {
 /// Byte ranges that differ between two versions of a line, or `None` if they
 /// have too little in common for that to be helpful.
 pub fn refine(a: &str, b: &str) -> Option<[Vec<Range<usize>>; 2]> {
-    fn words(s: &str) -> Vec<&str> {
-        let class = |c: char| {
-            if c.is_alphanumeric() || c == '_' {
-                1
-            } else {
-                0
-            }
-        };
-        let mut out = Vec::new();
-        let mut start = 0;
-        let mut previous = 0;
-        for (i, c) in s.char_indices() {
-            let k = class(c);
-            if i > start && (k == 0 || k != previous) {
-                out.push(&s[start..i]);
-                start = i;
-            }
-            previous = k;
-        }
-        if start < s.len() {
-            out.push(&s[start..]);
-        }
-        out
-    }
-    let sides = [words(a), words(b)];
+    let sides = [a, b].map(|s| pair::words(s).collect::<Vec<_>>());
     let mut input = InternedInput::default();
     input.update_before(sides[0].iter().copied());
     input.update_after(sides[1].iter().copied());
     let mut diff = Diff::compute(Algorithm::Myers, &input);
     diff.postprocess_no_heuristic(&input);
 
-    let offsets = sides.each_ref().map(|words| {
-        let mut at = 0;
-        let mut v = vec![0];
-        v.extend(words.iter().map(|w| {
-            at += w.len();
-            at
-        }));
-        v
-    });
-    let mut out = [Vec::new(), Vec::new()];
+    let mut changes: Vec<[Range<usize>; 2]> = Vec::new();
     for h in diff.hunks() {
-        for (side, r) in [h.before, h.after].into_iter().enumerate() {
-            if !r.is_empty() {
-                out[side].push(offsets[side][r.start as usize]..offsets[side][r.end as usize]);
+        let [x, y] = [h.before, h.after].map(|r| r.start as usize..r.end as usize);
+        match changes.last_mut() {
+            // Words changed one after the other are one change.
+            Some([p, q]) if sides[0][p.end..x.start].iter().all(|w| w.trim().is_empty()) => {
+                (p.end, q.end) = (x.end, y.end);
+            }
+            _ => changes.push([x, y]),
+        }
+    }
+
+    // Text that was only added to a line, however long, is worth showing. So
+    // what counts is how much of the shorter version is left.
+    let weigh = |words: &[&str]| words.iter().map(|w| w.trim().len()).sum::<usize>();
+    let total = sides.each_ref().map(|words| weigh(words));
+    let changed: usize = changes.iter().map(|c| weigh(&sides[0][c[0].clone()])).sum();
+    if (total[0] - changed) * 10 < total[0].min(total[1]) * 3 {
+        return None;
+    }
+
+    let mut out = [Vec::new(), Vec::new()];
+    for (side, words) in sides.iter().enumerate() {
+        let (mut at, mut word) = (0, 0);
+        let mut offset = |to: usize| {
+            at += words[word..to].iter().map(|w| w.len()).sum::<usize>();
+            word = to;
+            at
+        };
+        for change in &changes {
+            let range = offset(change[side].start)..offset(change[side].end);
+            if !range.is_empty() {
+                out[side].push(range);
             }
         }
     }
-    let changed: usize = out.iter().flatten().map(|r| r.len()).sum();
-    (changed * 2 <= a.trim().len() + b.trim().len()).then_some(out)
+    Some(out)
 }
 
 #[cfg(test)]
@@ -802,6 +857,11 @@ mod tests {
             (i, j) = (h.lines(0).end, h.lines(1).end);
         }
         assert_eq!(la[i..], lb[j..]);
+        for (side, doc) in [a, b].into_iter().enumerate() {
+            for line in 0..doc.line_count() {
+                assert_eq!(map.row(map.row_of(side, line)).lines[side], Some(line));
+            }
+        }
         for row in 0..map.row_count() {
             for (side, line) in map.row(row).lines.into_iter().enumerate() {
                 if let Some(line) = line {
@@ -943,5 +1003,70 @@ mod tests {
         let [a, b] = refine("let total = 10;", "let total = 25;").unwrap();
         assert!(a.iter().chain(&b).eq(&[12..14, 12..14]));
         assert!(refine("abc", "xyz").is_none());
+
+        let marked = |a: &str, b: &str| {
+            let [x, y] = refine(a, b).unwrap();
+            let pick =
+                |s: &str, r: Vec<Range<usize>>| r.into_iter().map(|r| s[r].to_owned()).collect();
+            let sides: [Vec<String>; 2] = [pick(a, x), pick(b, y)];
+            sides
+        };
+        // Whole words, also in Korean.
+        let [a, b] = marked("나는 학교에 간다", "나는 학교에서 간다");
+        assert_eq!((a, b), (vec!["학교에".into()], vec!["학교에서".into()]));
+        // More than half of the line is new.
+        let [a, b] = marked("call()", "call() and a much longer tail than before");
+        assert_eq!(
+            (a.len(), b),
+            (0, vec![" and a much longer tail than before".into()])
+        );
+        // Neighbours are marked as one.
+        let [a, _] = marked("the old small house stands", "the new big house stands");
+        assert_eq!(a, ["old small"]);
+    }
+
+    #[test]
+    fn similar_lines_share_a_row() {
+        let build = |a: &[String], b: &[String]| {
+            let docs = [doc(a), doc(b)];
+            let p = Progress::default();
+            let hunks = compare([&docs[0], &docs[1]], [None, None], Ignore::default(), &p).unwrap();
+            let map = Alignment::new(hunks, [&docs[0], &docs[1]]);
+            check(&map, &docs[0], &docs[1]);
+            (docs, map)
+        };
+        let lines = |s: &str| -> Vec<String> { s.lines().map(|l| format!("{l}\n")).collect() };
+        let a = lines("start\nlet width = 10;\nlet height = 20;\nend");
+        let b = lines("start\n// a new comment here\nlet width = 15;\nlet height = 25;\nend");
+        let (_, map) = build(&a, &b);
+        assert_eq!(map.hunks().len(), 1);
+        let rows: Vec<_> = (0..map.row_count()).map(|r| map.row(r).lines).collect();
+        let expected = [
+            [Some(0), Some(0)],
+            [None, Some(1)],
+            [Some(1), Some(2)],
+            [Some(2), Some(3)],
+            [Some(3), Some(4)],
+        ];
+        assert_eq!(rows[..5], expected);
+        assert_eq!(map.line_from(0, 1), 1);
+        assert_eq!(map.clone().swapped().row(1).lines, [Some(1), None]);
+
+        // Thousands of lines that all differ in their indentation.
+        let a: Vec<String> = (0..60_000).map(|i| format!("line number {i}\n")).collect();
+        let mut b: Vec<String> = a.iter().map(|l| format!("  {l}")).collect();
+        b.insert(100, "something else\n".into());
+        let (mut docs, mut map) = build(&a, &b);
+        assert_eq!(map.hunks().len(), 1);
+        assert_eq!(map.row(50_000).lines, [Some(49_999), Some(50_000)]);
+        // Too large to be compared again, but the lines stay together.
+        for (at, new, moved) in [(30_000, "x\ny\n", 1), (30_000, "", 0), (99, "", -1)] {
+            let done = docs[0].replace_lines(at..at + 1, vec![new.as_bytes().to_vec().into()]);
+            map.apply(0, done.change, [&docs[0], &docs[1]], Ignore::default());
+            check(&map, &docs[0], &docs[1]);
+            let line = 49_999usize.checked_add_signed(moved).unwrap();
+            let row = map.row_of(0, line);
+            assert_eq!(map.row(row).lines, [Some(line), Some(50_000)]);
+        }
     }
 }

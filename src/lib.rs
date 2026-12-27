@@ -5,4 +5,5 @@ pub mod doc;
 pub mod folds;
 pub mod layout;
 pub mod load;
+pub mod pair;
 pub mod text;
